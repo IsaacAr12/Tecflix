@@ -144,3 +144,41 @@ jobs:
           name: cobertura-user-api
           path: tecflix-project/cobertura-usuarios.info
           if-no-files-found: ignore
+
+  web-app:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tecflix-project/web-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tecflix-project/web-app/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Compilar
+        run: npm run build
+
+      - name: Pruebas unitarias y cobertura (mínimo 90 %)
+        run: npm run test:cobertura
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-app-dist
+          path: tecflix-project/web-app/dist
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cobertura-web-app
+          path: tecflix-project/web-app/coverage
+          if-no-files-found: ignore
