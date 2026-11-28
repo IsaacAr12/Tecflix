@@ -2,8 +2,7 @@
 #   docker compose up --build
 # TOKEN_INTERNO se puede cambiar con un archivo .env junto a este archivo.
 #
-# El API de usuarios y la aplicación web se agregan aquí cuando estén listos; mientras
-# tanto, URL_API_USUARIOS apunta a http://user-api:8081.
+# La aplicación web se agrega aquí cuando esté lista.
 services:
   mongo:
     image: mongo:7
@@ -38,6 +37,24 @@ services:
       - ./observabilidad/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
       - "9090:9090"
+    depends_on:
+      - otel-collector
+
+  user-api:
+    build:
+      context: .
+      dockerfile: user-api/Dockerfile
+    environment:
+      PUERTO: "8081"
+      TOKEN_INTERNO: "${TOKEN_INTERNO:-cambiar-este-token}"
+      ORIGEN_APP_WEB: "http://localhost:5173"
+      DIR_DATOS_USUARIOS: "/datos/usuarios"
+      CUOTA_POR_DEFECTO_BYTES: "1073741824"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
+    volumes:
+      - usuarios_datos:/datos/usuarios
+    ports:
+      - "8081:8081"
     depends_on:
       - otel-collector
 
@@ -77,9 +94,11 @@ services:
     ports:
       - "8083:8083"
     depends_on:
+      - user-api
       - metadata-api
       - otel-collector
 
 volumes:
   mongo_datos:
+  usuarios_datos:
   videos:

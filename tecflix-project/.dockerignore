@@ -2,3 +2,5 @@
 **/build-*/
 **/datos/
 .env
+*.dat
+*.idx

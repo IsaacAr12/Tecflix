@@ -101,3 +101,46 @@ jobs:
           name: cobertura-streaming-api
           path: tecflix-project/cobertura-streaming.info
           if-no-files-found: ignore
+
+  user-api:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tecflix-project
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencias del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev gcovr
+
+      - name: Compilar con cobertura
+        run: |
+          cmake -S user-api -B build-cov -DCMAKE_BUILD_TYPE=Release -DTECFLIX_COBERTURA=ON
+          cmake --build build-cov -j"$(nproc)"
+
+      - name: Pruebas unitarias
+        run: ctest --test-dir build-cov --output-on-failure
+
+      - name: Cobertura (mínimo 90 %)
+        run: >
+          gcovr -r . --filter 'user-api/src/' --filter 'common/src/' --exclude '.*main\.cpp'
+          --fail-under-line 90 --print-summary --lcov cobertura-usuarios.info build-cov
+
+      - name: Compilar ejecutable final
+        run: |
+          cmake -S user-api -B build-release -DCMAKE_BUILD_TYPE=Release -DTECFLIX_PRUEBAS=OFF
+          cmake --build build-release -j"$(nproc)" --target user_api
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: user-api-linux-x64
+          path: tecflix-project/build-release/user_api
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cobertura-user-api
+          path: tecflix-project/cobertura-usuarios.info
+          if-no-files-found: ignore

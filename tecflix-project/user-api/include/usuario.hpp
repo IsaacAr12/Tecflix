@@ -1,44 +1,45 @@
-#include <cstdint>
+#ifndef USUARIOS_USUARIO_HPP
+#define USUARIOS_USUARIO_HPP
+
 #include <array>
+#include <cstdint>
+#include <nlohmann/json.hpp>
+#include <string>
 
-namespace tecflix {
+namespace tecflix::usuarios {
 
-// Define constants for fixed sizes
-constexpr size_t MAX_USERNAME_LENGTH = 32;
-constexpr size_t MAX_EMAIL_LENGTH = 64;
+constexpr size_t kLargoSal = 16;
+constexpr size_t kLargoHash = 32;
 
-// Fixed-size structure for User
-struct Usuario {
-    uint64_t id; // Unique identifier for the user
-    char username[MAX_USERNAME_LENGTH]; // Username with fixed size
-    char email[MAX_EMAIL_LENGTH]; // Email with fixed size
-    uint8_t age; // Age of the user
-    bool isActive; // Status of the user account
-
-    // Constructor to initialize the user structure
-    Usuario(uint64_t _id = 0, const char* _username = "", const char* _email = "", uint8_t _age = 0, bool _isActive = false)
-        : id(_id), age(_age), isActive(_isActive) {
-        // Initialize username and email with empty strings
-        std::fill(std::begin(username), std::end(username), '\0');
-        std::fill(std::begin(email), std::end(email), '\0');
-
-        // Copy provided username and email into the fixed-size arrays
-        if (_username) {
-            std::copy_n(_username, std::min(strlen(_username), MAX_USERNAME_LENGTH - 1), username);
-        }
-        if (_email) {
-            std::copy_n(_email, std::min(strlen(_email), MAX_EMAIL_LENGTH - 1), email);
-        }
-    }
-
-    // Function to print user details (for debugging purposes)
-    void print() const {
-        printf("ID: %lu\n", id);
-        printf("Username: %s\n", username);
-        printf("Email: %s\n", email);
-        printf("Age: %u\n", age);
-        printf("Is Active: %s\n", isActive ? "true" : "false");
-    }
+// Sal y hash PBKDF2 de la contraseña (SPEC 11.6). Nunca se guarda la contraseña.
+struct CredencialesClave {
+    std::array<uint8_t, kLargoSal> sal{};
+    std::array<uint8_t, kLargoHash> hash{};
 };
 
-} // namespace tecflix
+// Entidad de usuario (SPEC 11.8). No conoce el formato binario (eso es RegistroUsuario).
+struct Usuario {
+    uint32_t id = 0;
+    std::string nombreUsuario;
+    std::string email;
+    uint64_t cuotaBytes = 0;
+    uint64_t usadoBytes = 0;
+    int64_t fechaRegistro = 0;  // segundos Unix (UTC)
+    bool activo = true;         // false = eliminado (borrado lógico, SPEC 11.4)
+    CredencialesClave credenciales;
+
+    uint64_t disponibleBytes() const { return usadoBytes >= cuotaBytes ? 0 : cuotaBytes - usadoBytes; }
+
+    // Respuesta pública del API: nunca incluye la sal ni el hash (SPEC 11.3).
+    nlohmann::json aJson() const;
+
+    // Respuesta de GET /usuarios/{id}/cuota y de POST /usuarios/{id}/uso (SPEC 6.9).
+    nlohmann::json cuotaAJson() const;
+};
+
+// Minúsculas ASCII: nombre_usuario y email son únicos sin distinguir mayúsculas (SPEC 11.2).
+std::string aMinusculas(const std::string& texto);
+
+}  // namespace tecflix::usuarios
+
+#endif  // USUARIOS_USUARIO_HPP

@@ -12,3 +12,6 @@ datos/
 *.info
 # Secretos de docker compose
 .env
+# Datos del API de usuarios (usuarios.dat e indice.idx): nunca van al repositorio
+*.dat
+*.idx

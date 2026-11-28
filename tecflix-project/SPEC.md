@@ -9,6 +9,7 @@ Tecflix es una plataforma distribuida de streaming de video compuesta por una ap
 - **Tipo:** REST API en C++.
 - **Almacenamiento de Datos:** Archivos en formato binario estructurado en disco (`usuarios.dat` e `indice.idx`).
 - **Estructura de Datos Obligatoria:** Implementación de un Árbol B en disco de orden M=5 dentro del espacio de nombres `tecflix` para optimizar el rendimiento de las búsquedas por ID de usuario.
+- **Detalle:** ver sección 11 (registro, endpoints, unicidad, contraseñas, concurrencia) y sección 6.9 (cuota).
 
 ### B. API de Metadata (C++)
 - **Tipo:** REST API en C++.
@@ -50,6 +51,22 @@ Para garantizar el rendimiento óptimo exigido por la cátedra, el índice estru
 - **Persistencia Exacta de Nodos:** Queda estrictamente prohibido el cálculo relativo o matemático de posiciones de hijos basándose en el offset del padre. Cada operación de escritura sobre páginas existentes (`escribirNodo`) debe realizarse utilizando de forma explícita el desplazamiento absoluto en bytes (`uint64_t`) capturado durante su lectura original en disco.
 - **Verificación de Hojas Estáticas:** Para determinar si un nodo en proceso de división debe transferir enlaces de hijos hacia la página nueva, queda estrictamente prohibido el uso del método `.empty()` sobre contenedores `std::array`. El estado estructural se valida inspeccionando si el offset del primer hijo apunta a una dirección no nula (`hijos[0] != 0`).
 
+### 4.3 Decisiones de Implementación del Índice
+- **Resultado de la búsqueda:** `buscar` devuelve `std::optional<uint64_t>`. No se usa `0` como "no encontrado", porque `0` ya significa "sin nodo" en el archivo de índices (sección 3.3).
+- **Inserción proactiva:** al bajar desde la raíz, todo nodo lleno (4 claves) se divide **antes** de entrar en él, así nunca hay que volver hacia arriba. La división deja `2` claves en el nodo original, promueve la clave del medio (la tercera) y pasa la última clave (`1`) al nodo nuevo, con sus hijos `hijos[3]` e `hijos[4]`.
+  - Como `MAX_CLAVES` es par, el nodo nuevo queda con 1 clave, por debajo de la ocupación mínima teórica de un árbol de orden 5 (2 claves). Es aceptable porque el índice **no borra claves** (la eliminación de usuarios es lógica, sección 11.4): la ocupación mínima solo importa al borrar. Lo que sí se garantiza y se prueba:
+    1. las claves de cada nodo están en orden estricto;
+    2. un nodo interno con `n` claves tiene `n + 1` hijos no nulos, y una hoja tiene todos sus hijos en `0`;
+    3. todas las hojas están a la misma profundidad;
+    4. cada clave de un subárbol queda dentro del rango que fijan las claves del padre;
+    5. ningún nodo supera `MAX_CLAVES`.
+- **Claves repetidas:** `insertar` devuelve `false` y no modifica el archivo si el id ya existe.
+- **Relleno a cero:** todo `NodoBTree` se pone en ceros (`std::memset`) antes de llenarlo, porque `ParClaveValor` tiene 4 bytes de relleno y si no se escribirían bytes sin inicializar. El tamaño del nodo (112 bytes) se verifica con `static_assert`.
+- **Persistencia de la raíz:** la cabecera de 8 bytes se escribe cada vez que la raíz cambia (no solo en el destructor), y cada inserción termina con `flush()`.
+- **Errores de disco:** si una lectura o escritura falla (`failbit`, archivo truncado, cabecera inválida), se lanza `ErrorAlmacenamiento`; nunca se sigue con datos a medias.
+- **Hilos:** `BTreeIndex` **no** es seguro entre hilos (un `std::fstream` compartido mueve su cabezal en cada lectura). Quien lo use debe serializar los accesos (en el API de usuarios, el repositorio, sección 11.7).
+- **Diagnóstico:** `validarEstructura()` comprueba los cinco puntos anteriores y `contarClaves()` cuenta las claves; los usan las pruebas.
+
 ## 5. Instrucciones de Contexto para el Asistente de IA (Continue)
 - Todo el código de C++ generado debe cumplir con el estándar C++17 o superior y compilarse nativamente mediante CMake.
 - Se debe respetar el uso de `std::array` estáticos dentro de las estructuras para no alterar la alineación de memoria en el disco.
@@ -81,6 +98,7 @@ Toda la configuración se lee de variables de entorno. Queda prohibido escribir 
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | los tres APIs | Dirección del collector |
 | `DIR_VIDEOS`, `HILOS_TRANSCODIFICACION`, `MAX_BYTES_SUBIDA` | Streaming | Carpeta de videos, hilos de FFMPEG, tamaño máximo por archivo |
 | `CUOTA_POR_DEFECTO_BYTES` | Usuarios | Cuota asignada al registrarse (1 GB por defecto) |
+| `DIR_DATOS_USUARIOS` | Usuarios | Carpeta de `usuarios.dat` e `indice.idx` (`datos` por defecto; `/datos/usuarios` en Docker) |
 
 Si falta una variable obligatoria (`TOKEN_INTERNO` y las URLs), el API termina al arrancar con un mensaje claro.
 
@@ -106,7 +124,7 @@ Si falta una variable obligatoria (`TOKEN_INTERNO` y las URLs), el API termina a
 | HTTP | `codigo` | Cuándo |
 |---|---|---|
 | 400 | `DATOS_INVALIDOS` | Campo inválido, JSON mal formado, parámetro inválido, formato de video no soportado |
-| 401 | `NO_AUTENTICADO` | Falta `X-Usuario-Id` o es inválido; falta `X-Token-Interno` o no coincide |
+| 401 | `NO_AUTENTICADO` | Falta `X-Usuario-Id` o es inválido; falta `X-Token-Interno` o no coincide; credenciales de inicio de sesión incorrectas |
 | 403 | `SIN_PERMISO` | El usuario ve el recurso, pero no puede hacer esa acción (por ejemplo, editar un video público ajeno) |
 | 404 | `NO_ENCONTRADO` | No existe, **o es privado de otro usuario**: así no se revela que existe |
 | 409 | `CONFLICTO` | El recurso no está en el estado esperado (por ejemplo, borrar un video que se está procesando) |
@@ -190,8 +208,9 @@ Endpoints nuevos:
 - `GET /usuarios/{id}/cuota` (`X-Usuario-Id` igual a `{id}`, o `X-Token-Interno`). Responde `{"cuota_bytes": ..., "usado_bytes": ..., "disponible_bytes": ...}`.
 - `POST /usuarios/{id}/uso` (**interno**, `X-Token-Interno`). Recibe `{"delta_bytes": <int64>}`.
   - La lectura, la verificación y la escritura de `usado_bytes` se hacen de forma **atómica** (bajo un `std::mutex`), para que dos subidas simultáneas no superen la cuota.
-  - Si el nuevo uso superaría la cuota, responde `413`.
+  - Si el nuevo uso superaría la cuota, responde `413` (`CUOTA_EXCEDIDA`) y no cambia nada.
   - Si quedaría negativo, se deja en `0` y se registra una advertencia en el log.
+  - Si se aplica, responde `200` con `{"cuota_bytes": ..., "usado_bytes": ..., "disponible_bytes": ...}`.
   - `cuota_bytes` no se puede modificar por ningún endpoint.
   - En la V2.0, con dos instancias, esta operación debe seguir siendo atómica entre instancias (ver la sección de redundancia).
 
@@ -362,6 +381,12 @@ tecflix-project/
 ├── docker-compose.yml        (mongo, otel-collector, prometheus, aspire-dashboard, los tres APIs)
 ├── common/                   (servidor HTTP base, errores, CORS, /salud, configuración, telemetría)
 ├── user-api/
+│   ├── CMakeLists.txt, Dockerfile
+│   ├── include/   btree_index.hpp, usuario.hpp, registro_usuario.hpp, hasher_clave.hpp,
+│   │              repositorio_usuarios.hpp, repositorio_archivo.hpp, servicio_usuarios.hpp,
+│   │              controlador_usuarios.hpp
+│   ├── src/       (un .cpp por cada .hpp) + main.cpp
+│   └── tests/
 ├── metadata-api/
 │   ├── CMakeLists.txt
 │   ├── include/   video_metadata.hpp, repositorio_metadata.hpp, repositorio_mongo.hpp,
@@ -378,3 +403,128 @@ tecflix-project/
 ├── web-app/
 └── .github/workflows/ci.yml
 ```
+---
+
+## 11. API de Usuarios (C++ + Árbol B en disco)
+
+### 11.1 Archivos y Formato Binario
+Los datos viven en `DIR_DATOS_USUARIOS`. La carpeta se crea si no existe.
+
+**`usuarios.dat`** empieza con una cabecera de 16 bytes y sigue con registros de tamaño fijo, uno detrás de otro:
+
+| Cabecera | Tipo | Valor |
+|---|---|---|
+| `magia` | `char[4]` | `"TFXU"` |
+| `version` | `uint32_t` | `1` |
+| `tamano_registro` | `uint32_t` | `sizeof(RegistroUsuario)` |
+| `reservado` | `uint32_t` | `0` |
+
+Al abrir, si la cabecera no coincide, el API termina con un error claro: nunca interpreta un archivo ajeno. Como el primer registro empieza en el byte 16, ningún registro tiene `byte_offset = 0`.
+
+| Campo de `RegistroUsuario` | Tipo | Bytes | Notas |
+|---|---|---|---|
+| `id` | `uint32_t` | 4 | Clave del árbol B |
+| `activo` | `uint8_t` | 1 | `1` activo, `0` eliminado (sección 11.4) |
+| `reservado` | `uint8_t[3]` | 3 | Relleno explícito, en ceros |
+| `cuota_bytes` | `uint64_t` | 8 | Fija desde el registro |
+| `usado_bytes` | `uint64_t` | 8 | |
+| `fecha_registro` | `int64_t` | 8 | Segundos Unix (UTC) |
+| `nombre_usuario` | `char[32]` | 32 | Terminado en `\0` |
+| `email` | `char[64]` | 64 | Terminado en `\0` |
+| `sal` | `uint8_t[16]` | 16 | Sal aleatoria de la contraseña |
+| `hash_clave` | `uint8_t[32]` | 32 | PBKDF2-HMAC-SHA256 |
+| **Total** | | **176** | Se verifica con `static_assert` |
+
+- Cada registro se escribe y se lee completo con `reinterpret_cast<char*>`, desde el `byte_offset` que guarda el árbol B. Antes de llenarlo se pone en ceros (`std::memset`).
+- Un registro se actualiza **en su sitio** (mismo offset): los tamaños son fijos, así que el índice no cambia.
+- `indice.idx` es el árbol B de las secciones 3 y 4.
+
+### 11.2 Reglas de Validación
+| Campo | Regla |
+|---|---|
+| `nombre_usuario` | De 3 a 31 caracteres: letras ASCII, dígitos, `_`, `.` y `-` |
+| `email` | Hasta 63 caracteres, sin espacios, con una sola `@`, parte local no vacía y dominio con al menos un punto |
+| `clave` | De 8 a 128 caracteres |
+
+- `nombre_usuario` y `email` son únicos **sin distinguir mayúsculas**. Se guardan como los escribió el usuario.
+- Cualquier campo que no sea de los esperados responde `400`. En particular, no se puede enviar `id`, `cuota_bytes`, `usado_bytes` ni `activo`: la cuota no se puede modificar por ningún camino (sección 6.9).
+- Un campo con el tipo equivocado (por ejemplo, un número en lugar de texto) responde `400`.
+
+### 11.3 Endpoints
+`{id}` debe ser un entero entre 1 y 4294967295; si no, `400`. El orden de las verificaciones es siempre: formato del id (`400`) → identidad (`401`) → permiso (`403`) → existencia (`404`). Así un usuario no averigua si existe otro id.
+
+"Propio" significa que `X-Usuario-Id` es igual a `{id}`. "Interno" significa `X-Token-Interno` válido.
+
+| Método | Ruta | Quién | Descripción |
+|---|---|---|---|
+| `POST` | `/usuarios` | público | Registro. Cuerpo `{"nombre_usuario", "email", "clave"}`. `201` con el usuario. `409` si el nombre o el email ya existen |
+| `POST` | `/usuarios/login` | público | Cuerpo `{"nombre_usuario", "clave"}`. `200` con el usuario; `401` si las credenciales son incorrectas |
+| `GET` | `/usuarios/{id}` | propio o interno | `200` con el usuario |
+| `PUT` | `/usuarios/{id}` | propio | Actualiza `email` y/o `clave` (sección 11.5). `200` con el usuario |
+| `DELETE` | `/usuarios/{id}` | propio | Borrado lógico (sección 11.4). `204` |
+| `GET` | `/usuarios/{id}/cuota` | propio o interno | Sección 6.9 |
+| `POST` | `/usuarios/{id}/uso` | interno | Sección 6.9 |
+
+**El usuario que devuelve la API** nunca incluye la sal ni el hash:
+```json
+{"id": 7, "nombre_usuario": "ana", "email": "ana@correo.com", "cuota_bytes": 1073741824,
+ "usado_bytes": 0, "disponible_bytes": 1073741824, "fecha_registro": 1767225600}
+```
+
+**Inicio de sesión (V1).** El `login` solo comprueba las credenciales y devuelve el `id`; la aplicación web lo guarda y lo envía como `X-Usuario-Id` (sección 6.5). No hay *tokens* de sesión en la V1.
+- El mensaje de error es el mismo si el usuario no existe o la contraseña es incorrecta, para no revelar qué usuarios existen.
+- Si el usuario no existe, de todos modos se calcula un hash de mentira, para que el tiempo de respuesta no lo delate.
+
+### 11.4 Eliminación (borrado lógico)
+- `DELETE /usuarios/{id}` marca `activo = 0` en el registro. No se borra nada de `usuarios.dat` ni del árbol B (por eso el índice no necesita borrar claves, sección 4.3), y el `id` **nunca se reutiliza**.
+- Se rechaza con `409` (`CONFLICTO`) si `usado_bytes > 0`: el usuario todavía tiene videos. Debe borrarlos primero (sección 6.8, que libera la cuota). Así no quedan videos huérfanos en Metadata ni en Streaming.
+- Al eliminar, el `nombre_usuario` y el `email` quedan libres para un registro nuevo.
+- Un usuario eliminado responde `404` en todos los endpoints y no puede iniciar sesión.
+
+### 11.5 Actualización
+- Se puede cambiar `email` y `clave`. **No** se puede cambiar `nombre_usuario`, porque Metadata guarda una copia como `autor_nombre` (sección 7.1) y quedaría desactualizada.
+- Para cambiar la `clave` se exige también `clave_actual`; si no coincide, `401`.
+- Un cuerpo sin ningún campo a cambiar responde `400`.
+
+### 11.6 Contraseñas
+- Se guarda **solo** PBKDF2-HMAC-SHA256 con 100 000 iteraciones y una sal aleatoria de 16 bytes por usuario (`RAND_bytes`). Nunca se guarda ni se escribe en el log la contraseña.
+- Se usa OpenSSL (`PKCS5_PBKDF2_HMAC`). No se implementa criptografía propia.
+- La comparación del hash es de tiempo constante (`CRYPTO_memcmp`).
+- Limitación de la V1: no hay límite de intentos de inicio de sesión.
+
+### 11.7 Unicidad, Identificadores y Concurrencia
+- **Búsqueda por nombre y email.** El árbol B solo indexa por `id` (sección 3). Al arrancar, el repositorio recorre `usuarios.dat` **una vez** y arma dos tablas en memoria (`nombre en minúsculas → id` y `email en minúsculas → id`) con los usuarios activos. Se mantienen al registrar, actualizar y eliminar. Los datos siguen en disco; las tablas solo se pueden reconstruir y no se guardan.
+- **Identificadores.** Se asignan de forma autoincremental desde `1`. Al arrancar, el siguiente id es el mayor id de `usuarios.dat` más uno (cuenta también los eliminados), así que no se necesita un archivo de contador.
+- **Orden de escritura y recuperación.** Un registro nuevo se escribe primero en `usuarios.dat` y después en el árbol B. Al arrancar, para cada registro se comprueba que el índice lo encuentre y, si falta (índice borrado o caída entre los dos pasos), se vuelve a insertar.
+- **Concurrencia.** `httplib` atiende peticiones en varios hilos y un `std::fstream` no es seguro entre hilos.
+  - `RepositorioArchivo` protege con un `std::mutex` todo acceso a los dos archivos y a las dos tablas.
+  - `ServicioUsuarios` usa otro `std::mutex` para toda operación que **lee, decide y escribe** (registro, actualización, eliminación y `/uso`). Así la verificación de la cuota y la suma de `usado_bytes` son atómicas: dos subidas simultáneas no pueden superar la cuota, y dos registros simultáneos no pueden repetir el nombre.
+  - Los mutex se toman siempre en el mismo orden (servicio, luego repositorio), por lo que no hay interbloqueo.
+
+### 11.8 Diseño de Clases
+`BTreeIndex`, `NodoBTree` y `ParClaveValor` están en el espacio de nombres `tecflix`. El resto, en `tecflix::usuarios`.
+- `Usuario`: entidad (con las credenciales, sin conocer el formato binario). `aJson()` produce la respuesta pública.
+- `RegistroUsuario`: el registro binario de 11.1 y sus conversiones desde y hacia `Usuario`. Es la única clase que conoce el formato del archivo.
+- `IHasherClave` / `HasherPbkdf2`: genera y verifica credenciales. Las pruebas usan pocas iteraciones.
+- `IRepositorioUsuarios`: interfaz con `crear`, `obtenerPorId`, `obtenerPorNombre`, `obtenerPorEmail`, `actualizar` y `disponible`.
+- `RepositorioArchivo`: implementación con `usuarios.dat` + `BTreeIndex`, más las tablas en memoria.
+- `ServicioUsuarios`: reglas de negocio (validaciones, permisos, cuota, unicidad, borrado lógico). Recibe por el constructor el repositorio, el hasher, la cuota por defecto y un reloj, para poder probarlo sin disco.
+- `ControladorUsuarios`: rutas de `httplib`, identificación del solicitante (propio o interno) y traducción de respuestas. Sin lógica de negocio.
+- Las pruebas del servicio usan un repositorio **en memoria** (seguro entre hilos) en lugar de un mock, para poder probar también la concurrencia. `RepositorioArchivo` y `BTreeIndex` se prueban contra archivos reales en una carpeta temporal.
+
+### 11.9 Telemetría
+Además de las métricas comunes (sección 9), `BTreeIndex` publica:
+- `btree_busqueda_duracion_ms` (histograma, una medición por búsqueda);
+- `btree_lecturas_disco_total` (contador de nodos leídos del disco, con la etiqueta `operacion` = `buscar` o `insertar`).
+
+Como los instrumentos se crean en el constructor, `Telemetria::inicializar()` se llama en `main()` antes de crear el repositorio.
+
+### 11.10 Pruebas (mínimo 90 % de cobertura)
+- **Árbol B:**
+  - inserción de 5 000 ids en orden ascendente, descendente y aleatorio (semilla fija), validando la estructura y buscando todos;
+  - ids repetidos, búsqueda de ids ausentes, árbol vacío;
+  - cerrar y reabrir el archivo y volver a buscar todo;
+  - cabecera inválida y archivo truncado.
+- **Repositorio:** persistencia entre aperturas, tablas de nombre y email reconstruidas, ids que continúan, recuperación de un índice borrado, cabecera inválida.
+- **Servicio:** cada regla de 11.2 a 11.6, la cuota exacta y excedida, el uso que no baja de cero, y una prueba con varios hilos reservando cuota al mismo tiempo.
+- **Controlador:** cada endpoint por HTTP real, con sus códigos `400`, `401`, `403`, `404`, `409` y `413`.
