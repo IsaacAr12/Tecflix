@@ -528,3 +528,82 @@ Como los instrumentos se crean en el constructor, `Telemetria::inicializar()` se
 - **Repositorio:** persistencia entre aperturas, tablas de nombre y email reconstruidas, ids que continúan, recuperación de un índice borrado, cabecera inválida.
 - **Servicio:** cada regla de 11.2 a 11.6, la cuota exacta y excedida, el uso que no baja de cero, y una prueba con varios hilos reservando cuota al mismo tiempo.
 - **Controlador:** cada endpoint por HTTP real, con sus códigos `400`, `401`, `403`, `404`, `409` y `413`.
+
+---
+
+## 12. Aplicación Web (React + TypeScript)
+
+### 12.1 Tecnología
+- React 18 + TypeScript + Vite, puerto **5173** (sección 6.1). Rutas con `react-router-dom`.
+- Reproductor: **Shaka Player** (sección 6.7). Es el reproductor de código abierto que exige el enunciado y lee MPEG-DASH.
+- Pruebas: Vitest + Testing Library (jsdom), con cobertura mínima de 90 %. Análisis estático con ESLint.
+- No se agrega ninguna librería de estado ni de estilos: el estado de sesión va en un contexto de React y los estilos en un solo archivo CSS.
+
+### 12.2 Configuración en tiempo de ejecución
+Las URL de los APIs no se escriben en el código (sección 6.2) ni se fijan al compilar: se leen de `window.TECFLIX_CONFIG`, que define el archivo `config.js` que carga `index.html` **antes** de la aplicación.
+- Variables: `URL_API_USUARIOS`, `URL_API_METADATA` y `URL_API_STREAMING` (las mismas de la sección 6.2). Son las URL **que usa el navegador**, no las de la red interna de Docker (por ejemplo `http://localhost:8081`).
+- En desarrollo, `public/config.js` trae los valores por defecto (`localhost:8081`, `8082` y `8083`).
+- En Docker, el contenedor genera `config.js` al arrancar desde sus variables de entorno, así la misma imagen sirve para la V1 y la V2.
+- Si falta una URL o no es `http(s)`, la aplicación muestra un mensaje de configuración en lugar de fallar en silencio.
+
+### 12.3 Sesión (V1)
+- `POST /usuarios/login` o `POST /usuarios` (sección 11.3) devuelven el usuario; la web guarda `{id, nombre_usuario, email}` en `localStorage` (`tecflix.sesion`). **Nunca** guarda la contraseña.
+- Todas las peticiones a los tres APIs llevan `X-Usuario-Id: <id>` (sección 6.5), incluidas las del reproductor.
+- Al abrir la aplicación se valida la sesión guardada con `GET /usuarios/{id}`: si responde `401`, `403` o `404`, se descarta y se muestra el formulario de ingreso. Si el API no responde, se conserva y se avisa.
+- Cerrar sesión borra `tecflix.sesion`.
+- Las rutas, salvo `/ingresar`, exigen sesión; sin ella se redirige a `/ingresar`.
+
+### 12.4 Pantallas
+| Ruta | Pantalla |
+|---|---|
+| `/ingresar` | Un formulario con dos pestañas: **Ingresar** y **Registrarse** |
+| `/` | Lista de videos, cuota y acciones |
+| `/subir` | Formulario de subida |
+| `/videos/:id` | Reproductor, detalles y, para el autor, edición y eliminación |
+
+**Ingresar / Registrarse.** Las validaciones del cliente repiten las del API (sección 11.2) para avisar antes de enviar: nombre de 3 a 31 caracteres (`A-Z a-z 0-9 _ . -`), email con formato válido y clave de 8 a 128 caracteres. El servidor sigue siendo quien decide: `409` (nombre o email repetidos) y `401` se muestran con el mensaje del API. Tras registrarse, la sesión se inicia sola.
+
+**Lista de videos (`/`).**
+- Muestra los videos del usuario y los públicos listos (lo decide Metadata, sección 7.3).
+- **Orden por título, autor o fecha de carga, ascendente o descendente.** El orden y la paginación se piden al API (`ordenar`, `orden`, `pagina`, `limite`); la web nunca reordena ni pagina por su cuenta.
+- Paginación con `Anterior`, `Siguiente` y `Página X de Y`; tamaño de página 10, 20 o 50. Cambiar el orden o el tamaño vuelve a la página 1.
+- Cada video muestra título, autor, fecha, duración, visibilidad y estado (`procesando`, `listo` o `error`, con su mensaje).
+- Si algún video **propio** está `procesando`, la lista se recarga cada 3 segundos hasta que ninguno lo esté.
+- Acciones: **Ver** (solo si está `listo`); **Editar** y **Eliminar** solo para el autor.
+- **Eliminar** pide confirmación y llama a `DELETE /videos/{id}` del API de Streaming (sección 6.8). `409` se explica ("el video todavía se está procesando"); `404` recarga la lista. Al terminar se refresca la cuota.
+
+**Cuota.** Una barra con lo usado y lo disponible (`GET /usuarios/{id}/cuota`), visible en el encabezado. Se refresca al abrir, al subir y al eliminar. La cuota no se puede cambiar desde la web (sección 6.9). Con más del 90 % usado la barra cambia de color.
+
+**Subida (`/subir`).**
+- Campos: `titulo` (obligatorio, 1 a 200 caracteres, no solo espacios), `descripcion` (hasta 5000), `tema` (hasta 100), `etiquetas` (separadas por coma; hasta 20, de 1 a 50 caracteres, sin repetidas), `visibilidad` (`privado` por defecto) y `archivo`.
+- Se avisa **antes de enviar** si la extensión no es `mp4`, `mov`, `mkv`, `webm` o `avi` (sección 6.6) o si el archivo es más grande que la cuota disponible.
+- El formulario se envía como `multipart/form-data` con **los campos de texto primero y `archivo` al final**, porque Streaming valida lo anterior antes de recibir el video. `etiquetas` va como texto JSON. Se usa `XMLHttpRequest` para mostrar una barra de progreso real y poder cancelar.
+- `202` lleva a la lista, donde el video aparece como `procesando`. `400` y `413` (`CUOTA_EXCEDIDA` o `ARCHIVO_DEMASIADO_GRANDE`) se muestran con el mensaje del API. Si el servidor corta la conexión antes de contestar (lo hace cuando rechaza un archivo demasiado grande sin leerlo), se explica que el archivo pudo superar la cuota o el máximo permitido.
+
+**Detalle y reproducción (`/videos/:id`).**
+- Pide la metadata a `GET /videos/{id}` (Metadata). `404` se muestra como "no existe o no tienes acceso".
+- Si el estado es `procesando`, muestra un aviso y consulta cada 3 segundos; si pasa a `error`, muestra el mensaje; si pasa a `listo`, carga el reproductor.
+- **Reproductor:** `GET {URL_API_STREAMING}/videos/{id}/manifest.mpd` con Shaka. El reproductor se configura con `getNetworkingEngine().registerRequestFilter(...)` para que **todas** sus peticiones (manifiesto y segmentos) lleven `X-Usuario-Id` (sección 6.7). Los errores de red de Shaka se traducen: `404` ("no tienes acceso"), `409` ("el video todavía se procesa") y otros. Al salir de la pantalla se destruye el reproductor.
+- **Solo el autor** ve "Editar" y "Eliminar". Editar usa `PUT /videos/{id}` (Metadata) con `titulo`, `descripcion`, `tema`, `etiquetas` y `visibilidad`, y nada más (otro campo daría `400`). Cambiar la visibilidad se hace desde el mismo formulario. `403` y `404` se muestran con el mensaje del API.
+
+### 12.5 Errores y accesibilidad
+- Todos los errores de los APIs tienen el formato de la sección 6.4; la web muestra el campo `mensaje` y nunca el cuerpo crudo. Si el API no responde, muestra "No se pudo conectar con el servidor".
+- Cada campo tiene su `<label>`; los errores y el progreso se anuncian con `role="alert"` o `aria-live`; los botones desactivados mientras se envía evitan doble envío.
+- Se usa texto de React (nunca `dangerouslySetInnerHTML`), así el título, la descripción y las etiquetas, que escriben los usuarios, no pueden inyectar código.
+
+### 12.6 Estructura
+```
+web-app/
+├── package.json, package-lock.json, tsconfig*.json, vite.config.ts, eslint.config.js, index.html
+├── public/config.js            (valores por defecto de desarrollo)
+├── Dockerfile, nginx.conf, docker/40-config.sh
+└── src/
+    ├── main.tsx, App.tsx, config.ts, tipos.ts, estilos.css
+    ├── api/        http.ts, usuarios.ts, metadata.ts, streaming.ts
+    ├── sesion/     ContextoSesion.tsx
+    ├── utilidades/ formato.ts, validaciones.ts
+    ├── componentes/ Encabezado, BarraCuota, FormularioVideo, ReproductorShaka, EstadoVideo, Paginacion, RutaProtegida
+    ├── paginas/    PaginaIngreso, PaginaVideos, PaginaSubida, PaginaVideo
+    └── pruebas/    (un archivo de pruebas por módulo)
+```
+`nginx` sirve los archivos estáticos y devuelve `index.html` para cualquier ruta (la aplicación es de una sola página).

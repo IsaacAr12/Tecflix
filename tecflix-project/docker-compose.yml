@@ -1,8 +1,6 @@
 # Tecflix V1.0 en una sola máquina (SPEC 6.1 y 10).
 #   docker compose up --build
 # TOKEN_INTERNO se puede cambiar con un archivo .env junto a este archivo.
-#
-# La aplicación web se agrega aquí cuando esté lista.
 services:
   mongo:
     image: mongo:7
@@ -21,7 +19,7 @@ services:
       - "18888:18888"   # interfaz: traces y métricas
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.115.0
+    image: otel/opentelemetry-collector-contrib:0.116.1
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
       - ./observabilidad/otel-collector.yaml:/etc/otelcol/config.yaml:ro
@@ -97,6 +95,21 @@ services:
       - user-api
       - metadata-api
       - otel-collector
+
+  web-app:
+    build:
+      context: web-app
+    environment:
+      # URL que usa el NAVEGADOR (no los nombres internos de Docker).
+      URL_API_USUARIOS: "http://localhost:8081"
+      URL_API_METADATA: "http://localhost:8082"
+      URL_API_STREAMING: "http://localhost:8083"
+    ports:
+      - "5173:5173"
+    depends_on:
+      - user-api
+      - metadata-api
+      - streaming-api
 
 volumes:
   mongo_datos:
