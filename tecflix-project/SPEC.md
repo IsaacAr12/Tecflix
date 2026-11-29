@@ -1,4 +1,6 @@
-# Documento de Especificaciones: Sistema Tecflix (V1.0)
+# Documento de Especificaciones: Sistema Tecflix (V1.0 y V2.0)
+
+> Las secciones 1 a 12 describen la V1.0 (tag `v1.0`). Las secciones 13 a 26 describen la V2.0 (rama `v2`, tag `v2.0`). Cuando una sección de la V2.0 cambia algo de la V1.0, lo dice explícitamente; si no dice nada, la regla de la V1.0 sigue vigente.
 
 ## 1. Descripción General del Sistema
 Tecflix es una plataforma distribuida de streaming de video compuesta por una aplicación web en ReactJS y tres microservicios independientes escritos en C++. El diseño debe contemplar la orientación a objetos, modularidad, preparación para redundancia en fases futuras, instrumentación con OpenTelemetry y una cobertura mínima de pruebas del 90%.
@@ -607,3 +609,550 @@ web-app/
     └── pruebas/    (un archivo de pruebas por módulo)
 ```
 `nginx` sirve los archivos estáticos y devuelve `index.html` para cualquier ruta (la aplicación es de una sola página).
+
+---
+
+# PARTE II: Versión 2.0
+
+## 13. Objetivos y Alcance de la V2.0
+
+La V2.0 cumple los cinco requerimientos del enunciado:
+
+| Requerimiento | Secciones |
+|---|---|
+| Eliminar *single points of failure* (dos máquinas) | 14 a 21 |
+| Mejorar el rendimiento (al menos 5 optimizaciones medidas) | 22 |
+| Pruebas de carga con usuarios concurrentes (uno vs. dos servidores) | 23 |
+| Integración continua (compilar, empaquetar, 90 % de cobertura) | 24 |
+| Pruebas funcionales con Playwright dentro del pipeline | 25 |
+
+**Principios de diseño de la V2.0:**
+- **Ninguna falla de una sola máquina detiene el sistema.** Se tolera la caída de cualquiera de las dos máquinas de APIs (A o B) o de la máquina de apoyo (C). No se tolera la caída simultánea de dos máquinas.
+- **Seguridad de los datos antes que disponibilidad.** Si el sistema no puede garantizar que una escritura no se pierde o que la cuota no se supera, rechaza la escritura (`503`) en lugar de arriesgarse. Las lecturas y la reproducción siguen funcionando.
+- **Un solo mecanismo de quórum.** El *replica set* de MongoDB (sección 16) es el único lugar donde se decide quién manda. El liderazgo del API de Usuarios se apoya en él (sección 17) en lugar de implementar un algoritmo de consenso propio.
+- **Cada optimización se puede apagar.** Toda optimización de la sección 22 tiene una variable de entorno que la activa, para medir antes y después con el mismo ejecutable.
+- **Los contratos de la V1.0 no cambian para la aplicación web**, salvo las listas de URL (sección 15.3). Los endpoints, códigos de error y formatos de las secciones 6 a 12 siguen igual.
+- **Medir primero.** Los scripts de carga (sección 23) se escriben y se ejecutan contra el tag `v1.0` **antes** de cambiar cualquier componente, para tener la línea base con la que se comparan las optimizaciones.
+
+**Fuera del alcance de la V2.0:** autenticación con tokens de sesión (se sigue usando `X-Usuario-Id`, sección 6.5), HTTPS dentro de la LAN, tolerar la caída de dos máquinas a la vez, y redundancia de la aplicación web (el enunciado la excluye).
+
+## 14. Topología de Despliegue
+
+### 14.1 Máquinas
+| Máquina | Rol | Contenedores |
+|---|---|---|
+| **A** | Nodo de APIs | `haproxy`, `user-api`, `metadata-api`, `streaming-api`, `mongo` (miembro con datos, prioridad 1), `otel-collector`, `prometheus`, `aspire-dashboard` |
+| **B** | Nodo de APIs (idéntico a A) | los mismos que A |
+| **C** | Apoyo | `web-app` y `mongo` (miembro con datos, **prioridad 0**: vota y guarda copia, nunca es primario) |
+| **D** (opcional) | Generador de carga | `k6` (sección 23). Si no hay una cuarta máquina, se usa C, y se documenta en los resultados |
+
+- A y B son simétricas: ejecutan las mismas imágenes con distinto archivo de variables (`nodo-a.env`, `nodo-b.env`).
+- C existe porque con dos votantes no hay mayoría cuando uno cae. Con tres miembros de MongoDB (A, B, C), cualquiera que caiga deja dos, que siguen siendo mayoría (sección 16). C no es un punto único de falla: si C cae, A y B siguen siendo mayoría y la web se puede volver a levantar en A o B con la misma imagen.
+- Las cuatro máquinas están en la misma LAN, con IP fija (o reservada en el router).
+
+### 14.2 Diagrama
+```
+                         Navegador (web servida desde C)
+                     URL_API_* = "http://A:808x,http://B:808x"
+                        │  failover en el cliente (15.3)  │
+              ┌─────────▼─────────┐             ┌─────────▼─────────┐
+ Máquina A    │ HAProxy :8081-8083│             │ HAProxy :8081-8083│   Máquina B
+              └──┬──────┬──────┬──┘             └──┬──────┬──────┬──┘
+                 │      │      │  (cada HAProxy balancea entre    │
+                 │      │      │   las instancias de A y de B)    │
+          user-api  metadata  streaming  ◄─────►  user-api  metadata  streaming
+           :9081     :9082     :9083   replicación  :9081    :9082     :9083
+             │          │         │    (17, 19)       │         │         │
+        usuarios.dat    │    DIR_VIDEOS          usuarios.dat   │    DIR_VIDEOS
+        indice.idx      │                        indice.idx     │
+                        └──────►  MongoDB replica set  ◄────────┘
+                             mongo-a (P/S) · mongo-b (P/S) · mongo-c (S, prioridad 0, en C)
+```
+
+### 14.3 Puertos
+| Puerto | Dónde | Quién lo usa |
+|---|---|---|
+| 8081, 8082, 8083 | HAProxy en A y B | Navegador y llamadas entre APIs (mismos puertos públicos que la V1.0) |
+| 9081, 9082, 9083 | Instancias de los APIs en A y B | Solo los HAProxy y la replicación entre pares. No se exponen al navegador |
+| 8404 | HAProxy en A y B | Estadísticas y métricas de HAProxy para Prometheus |
+| 27017 | MongoDB en A, B y C | APIs y otros miembros del replica set |
+| 4317/4318, 8889, 9090, 18888 | A y B | Telemetría (sección 20) |
+| 5173 | C | Aplicación web |
+
+Todos los puertos de esta tabla deben estar abiertos en el firewall de cada máquina para las IP de las otras.
+
+### 14.4 Variables de Entorno Nuevas (amplía la sección 6.2)
+| Variable | Usada por | Descripción |
+|---|---|---|
+| `NODO_ID` | los tres APIs | `A` o `B`. Se publica en `/salud`, en los logs y como atributo `service.instance.id` de la telemetría |
+| `IP_NODO_A`, `IP_NODO_B` | HAProxy | IP de cada máquina de APIs |
+| `URL_PAR_USUARIOS` | Usuarios | URL **directa** de la otra instancia de Usuarios (`http://<ip-par>:9081`), sin pasar por HAProxy. Solo para replicación |
+| `URL_PAR_STREAMING` | Streaming | URL directa de la otra instancia de Streaming (`http://<ip-par>:9083`). Solo para copiar paquetes DASH |
+| `URI_MONGO` | Metadata y Usuarios | Ahora incluye los tres miembros: `mongodb://<ip-a>:27017,<ip-b>:27017,<ip-c>:27017/?replicaSet=rs-tecflix&w=majority&readConcernLevel=majority&retryWrites=true` |
+| `LIDERAZGO_LEASE_SEG`, `LIDERAZGO_RENOVAR_SEG` | Usuarios | Duración del *lease* (10) y cada cuánto se renueva (2). Sección 17.2 |
+| `HILOS_HTTP` | los tres APIs | Hilos del servidor HTTP (sección 22, O5) |
+| `CACHE_AUTORIZACION_SEG`, `CONEXIONES_PERSISTENTES`, `CACHE_BTREE_NODOS`, `INDICES_LISTADO_V2`, `COMPRIMIR_RESPUESTAS` | según la optimización | Interruptores de la sección 22. `0` la apaga |
+
+**Cambio a 6.2:** `URL_API_USUARIOS`, `URL_API_METADATA` y `URL_API_STREAMING` aceptan una **lista separada por comas**. Un solo valor sigue funcionando (compatibilidad con la V1.0). Ver la sección 15.3.
+
+**Cambio a 6.4 (`/salud`):** la respuesta agrega `"nodo"` y, en Usuarios, `"rol"` (`"primario"` o `"replica"`). `version` pasa a `"2.0"`. El código `503` se reserva para cuando la instancia **no puede cumplir su función principal** (Usuarios: sus archivos; Metadata: MongoDB; Streaming: su carpeta de videos). Una dependencia secundaria caída se informa en `dependencias`, pero responde `200`, para que HAProxy no saque de servicio una instancia que todavía puede atender.
+
+**Códigos de error nuevos (amplía la tabla de 6.4):**
+| HTTP | `codigo` | Cuándo |
+|---|---|---|
+| 503 | `NO_ES_PRIMARIO` | Una escritura llegó a la instancia de Usuarios que no es primaria, o el primario perdió su *lease*. **Garantía: no se aplicó nada**, así que es seguro reintentarla |
+| 409 | `EPOCA_OBSOLETA` | (interno) La réplica recibió una replicación de un primario con una época vieja (sección 17.3) |
+
+## 15. Balanceo de Carga y Failover
+
+### 15.1 HAProxy (uno por máquina)
+- Imagen `haproxy:3.0` (LTS). La configuración vive en `despliegue/haproxy/haproxy.cfg` y lee `IP_NODO_A` e `IP_NODO_B` del entorno (`"${IP_NODO_A}"`), así que A y B usan el mismo archivo.
+- Cada HAProxy balancea entre **las dos** instancias (la local y la del par). Si un HAProxy cae, el navegador usa el otro (15.3); si una instancia cae, los dos HAProxy la sacan del balanceo.
+- **Health checks:** `option httpchk GET /salud` cada 1 s; una instancia sale tras 2 fallos y vuelve tras 2 éxitos. Así una caída se detecta en unos 2 a 3 segundos.
+- **Contrapresión (*backpressure*):** cada servidor tiene `maxconn` y el *frontend* tiene `timeout queue 5s`. Si la cola se llena, HAProxy responde `503` de inmediato en vez de dejar que los APIs se saturen. Este es el punto de "rechazo de peticiones" que mide la sección 23. Los valores iniciales (`maxconn` = `HILOS_HTTP` de la instancia) se ajustan con la prueba de carga.
+- **Tiempos de espera:** `timeout connect 2s`, `timeout client/server 30s` en general y `10m` en el backend de subidas de Streaming.
+- **Métricas:** `http-request use-service prometheus-exporter` en el puerto 8404 (sección 20).
+
+### 15.2 Reglas por API
+**Usuarios (8081):** las escrituras solo las puede hacer el primario (sección 17), así que hay dos backends:
+```
+frontend usuarios
+    bind :8081
+    acl escritura method POST PUT DELETE
+    acl es_login  path /usuarios/login
+    use_backend usuarios_escritura if escritura !es_login
+    default_backend usuarios_lectura
+
+backend usuarios_lectura                      # GET y login: cualquiera de las dos
+    balance roundrobin
+    option httpchk GET /salud
+    server a "${IP_NODO_A}:9081" check inter 1s fall 2 rise 2
+    server b "${IP_NODO_B}:9081" check inter 1s fall 2 rise 2
+
+backend usuarios_escritura                    # solo el primario pasa el check
+    option httpchk GET /salud/escritura
+    option http-buffer-request
+    retry-on conn-failure 503
+    retries 3
+    option redispatch 1
+    server a "${IP_NODO_A}:9081" check inter 1s fall 1 rise 1
+    server b "${IP_NODO_B}:9081" check inter 1s fall 1 rise 1
+```
+- `GET /salud/escritura` responde `200` solo en la instancia que tiene el *lease* vigente; en la otra, `503`.
+- Reintentar una escritura es seguro solo porque `503` en un endpoint de escritura de Usuarios **siempre** significa `NO_ES_PRIMARIO` (no se aplicó nada). Los demás fallos de Usuarios usan `500` o `502`, que HAProxy no reintenta.
+
+**Metadata (8082):** las dos instancias son iguales (no guardan estado; el estado está en MongoDB). `balance leastconn`, check a `/salud`.
+
+**Streaming (8083):** dos backends:
+- `POST /videos` (subidas) → `streaming_subidas`, `balance leastconn`, para repartir el trabajo de transcodificación entre las dos máquinas. Las subidas **no** se reintentan (el cuerpo es grande y no se guarda en HAProxy).
+- Todo lo demás → `streaming_reproduccion`, `balance roundrobin` (la optimización O6 lo cambia a afinidad por video).
+
+### 15.3 Failover en los Clientes
+Los clientes conocen **los dos** HAProxy y cambian de uno a otro si el que usan no responde.
+
+**C++ (`ClienteHttpInterno`, cambia la sección 6.3):**
+- Recibe la lista de URL de `URL_API_*`. En cada máquina, el primer elemento es el HAProxy **local** (`http://haproxy:808x`) y el segundo el del par.
+- Si la conexión falla (no hubo respuesta), reintenta **la misma petición** con la siguiente URL. Una respuesta HTTP, aunque sea un error, no provoca cambio de URL.
+- Recuerda la última URL que funcionó y vuelve a probar la primera cada 30 s.
+- Solo reintenta automáticamente `GET`, `PUT`, `DELETE` y las peticiones que llevan `X-Id-Operacion` (sección 17.6). Un `POST` sin ese encabezado no se reintenta.
+- ¿Por qué el HAProxy local va primero? Si la máquina entera cae, también cae el API que hace la llamada, así que el HAProxy local solo falla solo (por ejemplo, si se detiene su contenedor). En ese caso entra el del par.
+
+**Aplicación web (cambia la sección 12.2):**
+- `config.js` trae listas: `URL_API_USUARIOS: "http://<ip-a>:8081,http://<ip-b>:8081"` (igual para los otros dos). `leerConfiguracion()` valida **cada** URL de la lista.
+- `pedir()` (`api/http.ts`) usa la URL activa; si `fetch` lanza un error de red, reintenta con la siguiente y la marca como activa. Se hace para `GET`, `PUT`, `DELETE` y `POST /usuarios/login`.
+- `POST /usuarios` (registro) también se reintenta; si el reintento responde `409`, la web intenta `login` con las mismas credenciales y, si funciona, continúa como registrada (el primer intento sí llegó).
+- La subida (`XMLHttpRequest`) no se reintenta sola: si se corta, se muestra el error y el usuario la vuelve a enviar.
+- **Shaka Player:** el filtro de peticiones (sección 6.7) además reemplaza `request.uris` por la lista de URL equivalentes en los dos HAProxy. Shaka prueba las URI en orden en cada reintento, así que la reproducción sigue si un HAProxy cae a mitad del video.
+
+**Por qué no una IP virtual (keepalived/VRRP):** necesita que las máquinas compartan la red de capa 2 y red de host en Docker, lo que no funciona en Docker Desktop (Windows/Mac). El failover en el cliente funciona en cualquier sistema operativo y es fácil de demostrar. Se documenta como alternativa en el paper.
+
+## 16. MongoDB: Replica Set
+
+- Replica set `rs-tecflix` con tres miembros con datos: `mongo-a` (prioridad 1), `mongo-b` (prioridad 1) y `mongo-c` (prioridad 0, en C).
+- **Por qué tres y por qué C con datos (y no un árbitro):** con escritura `w: "majority"` hacen falta dos miembros que **guarden** el dato. Con un árbitro (que vota pero no guarda), si A o B cae solo queda un miembro con datos y las escrituras mayoritarias se quedan esperando. Con C como miembro con datos, cualquier caída deja dos copias.
+- **Prioridad 0 en C:** C vota y replica, pero nunca es primario, porque está lejos de los APIs (en la red) y puede estar cargada con la web o con k6.
+- **Garantías:** todos los APIs usan `w: "majority"`, `readConcern: "majority"` y `retryWrites=true` (en `URI_MONGO`). Así una escritura confirmada no se pierde en una elección y una lectura no ve datos que luego se deshacen.
+- **Elección:** si cae el primario, los otros dos eligen uno nuevo en unos 10 a 12 segundos (valor por defecto de `electionTimeoutMillis`). Durante ese tiempo, Metadata responde `502` en las escrituras y el driver reintenta las que puede. Este tiempo se mide en la prueba de failover (sección 23.6).
+- **Inicialización:** `despliegue/mongo/iniciar-replica.js` se ejecuta una sola vez (`rs.initiate` con las tres IP). Es idempotente: si el replica set ya existe, no hace nada.
+- **Índices:** `RepositorioMongo` los crea al arrancar (como en la V1.0). Crear un índice que ya existe no hace nada, así que las dos instancias de Metadata lo pueden hacer al mismo tiempo.
+
+## 17. API de Usuarios: Primario y Réplica
+
+El API de Usuarios guarda sus datos en archivos locales (`usuarios.dat` e `indice.idx`, sección 11). Con dos máquinas hay dos copias de esos archivos, y hay que garantizar tres cosas: que las dos copias digan lo mismo, que la cuota se siga verificando de forma atómica (sección 6.9) y que nunca haya dos instancias escribiendo a la vez (*split brain*).
+
+**Solución:** en todo momento hay **un solo primario**, que es el único que escribe, y una **réplica**, que recibe cada escritura del primario antes de que este responda al cliente. Las dos atienden lecturas.
+
+### 17.1 Roles
+| Rol | Lecturas (`GET`, login) | Escrituras (registro, actualización, eliminación, `/uso`) |
+|---|---|---|
+| `primario` | Sí | Sí, y las replica (17.3) |
+| `replica` | Sí | No: responde `503 NO_ES_PRIMARIO` |
+
+Ninguna instancia reenvía escrituras a la otra: lo resuelve HAProxy con `/salud/escritura` (15.2). Esto evita reenvíos en bucle y deja la lógica en un solo lugar.
+
+### 17.2 Liderazgo con *Lease* en MongoDB
+El liderazgo es un documento en la colección `liderazgo` de la base `tecflix`:
+```json
+{"_id": "user-api", "lider": "A", "epoca": 7, "expira": ISODate("..."), "al_dia": ["A", "B"]}
+```
+- `epoca`: número que sube cada vez que cambia el líder. Es el *fencing token* (17.3).
+- `expira`: hasta cuándo es válido el *lease*. Lo calcula **el servidor de MongoDB** (`$$NOW` + `LIDERAZGO_LEASE_SEG`), así no importa si los relojes de A y B están desfasados.
+- `al_dia`: nodos que tienen **todas** las escrituras confirmadas. Solo un nodo de esta lista puede ser líder (17.4).
+
+**Algoritmo (`GestorLiderazgo`, un hilo propio):**
+1. Cada `LIDERAZGO_RENOVAR_SEG` (2 s), hace un único `findOneAndUpdate` atómico, con `w: "majority"`:
+   - filtro: `_id = "user-api"` **y** (`lider = yo` **o** `expira < $$NOW`) **y** `al_dia` contiene `yo`;
+   - actualización (pipeline): `expira = $$NOW + lease`; si `lider ≠ yo`, entonces `lider = yo` y `epoca = epoca + 1`.
+2. Si la operación devuelve el documento con `lider = yo`, la instancia es primaria con esa `epoca`. Si no, es réplica.
+3. **Auto-*fencing*:** antes de **cada** escritura, el primario comprueba que su última renovación exitosa empezó hace menos de `lease − 2 × renovar` (10 − 4 = 6 s), medido con `std::chrono::steady_clock`. Si no, se declara réplica y responde `NO_ES_PRIMARIO`.
+   - El primario mide desde el momento en que **envió** la renovación, y MongoDB cuenta los 10 s desde que la **recibió**. Así el primario siempre cree que su *lease* vence antes de lo que realmente vence: nunca hay dos primarios con *lease* válido a la vez.
+4. Si MongoDB no responde, el primario deja de serlo a los 6 s (paso 3) y las escrituras de usuarios se rechazan hasta que vuelva la mayoría. Las lecturas y los inicios de sesión siguen funcionando.
+5. El documento se crea al arrancar si no existe (`insert` que ignora "clave duplicada"), con `lider = ""`, `epoca = 0`, `expira` en el pasado y `al_dia = ["A", "B"]`.
+
+**Por qué MongoDB y no un algoritmo propio (Raft, Bully):** con dos nodos no hay mayoría posible sin un tercero; el replica set ya tiene tres votantes y ya resuelve las elecciones con garantías probadas. El enunciado pide que los usuarios se guarden en archivo binario con árbol B, y eso no cambia: MongoDB solo guarda **quién manda**, nunca los usuarios.
+
+### 17.3 Replicación de Escrituras
+Cada escritura en el primario sigue este orden, **dentro** del `std::mutex` de `ServicioUsuarios` (sección 11.7), para que la réplica reciba las escrituras en el mismo orden en que se aplicaron:
+1. Verifica el *lease* (17.2, paso 3).
+2. Aplica el cambio en sus archivos (como en la V1.0, terminando con `flush()`).
+3. Incrementa su `secuencia` y la guarda en `replicacion.dat` (16 bytes: `epoca` y `secuencia`, `uint64_t` cada uno).
+4. Si la réplica está en `al_dia`, le envía `POST /interno/replicacion` a `URL_PAR_USUARIOS` (con `X-Token-Interno`, *timeout* de 500 ms):
+   ```json
+   {"epoca": 7, "secuencia": 1234, "registro": "<RegistroUsuario de 176 bytes en base64>",
+    "id_operacion": "6f1c...", "respuesta_operacion": {...}}
+   ```
+   Se envía el **registro binario completo** (sección 11.1) y no la operación, así la réplica no repite validaciones ni cálculos de PBKDF2: solo escribe el registro en su sitio (o lo anexa si el id es nuevo) y actualiza su índice y sus tablas.
+5. La réplica acepta solo si `epoca ≥` la mayor que conoce **y** `secuencia` = la suya + 1. Responde `200`.
+   - `epoca` menor: responde `409 EPOCA_OBSOLETA`. El primario que lo recibe se declara réplica de inmediato (alguien más tomó el liderazgo).
+   - `secuencia` con un salto: responde `409 CONFLICTO` y se marca como "necesita instantánea" (17.4).
+6. Si la réplica no confirma (*timeout*, error de red, `409` de secuencia), el primario la saca de `al_dia` en MongoDB (`w: "majority"`) **antes** de responder al cliente. Esa actualización es condicional a `lider = yo` y `epoca = la mía`, para que un primario viejo nunca modifique el documento del nuevo. Si tampoco puede escribir en MongoDB, se declara réplica y responde `503 NO_ES_PRIMARIO`. Esa escritura queda solo en su disco, pero se descarta cuando el nodo se resincroniza (17.4), y el cliente la puede reintentar con el mismo `X-Id-Operacion` (17.6).
+7. Responde al cliente.
+
+**Garantía:** toda escritura confirmada al cliente está en las dos copias, o la otra copia está fuera de `al_dia` y no puede ser líder. Por eso un cambio de líder nunca pierde una escritura confirmada.
+
+Costo: cada escritura espera un viaje de ida y vuelta en la LAN (alrededor de 1 ms) con el mutex tomado. Es aceptable porque las escrituras de usuarios son poco frecuentes comparadas con las lecturas; la métrica `replicacion_usuarios_duracion_ms` lo confirma en la prueba de carga.
+
+### 17.4 Resincronización (Instantánea)
+Una instancia se resincroniza **siempre** que arranca, cuando deja de ser primaria y cuando la réplica detecta un salto de secuencia. Nunca se confía en los archivos locales de un nodo que pudo quedarse atrás o adelantarse.
+1. La instancia se pone en rol `replica` y responde lecturas con lo que tiene. (Opción conservadora, configurable: no pasar el check de `/salud` hasta terminar.)
+2. Pide `GET /interno/instantanea` al primario (vía `URL_PAR_USUARIOS`). El primario, con el mutex de `ServicioUsuarios` tomado, responde un flujo con `epoca`, `secuencia`, la tabla de operaciones recientes (17.6) y el contenido de `usuarios.dat`. No envía `indice.idx`: cada nodo construye su propio índice.
+3. La réplica escribe todo en `usuarios.dat.nuevo`, lo renombra sobre `usuarios.dat` (operación atómica del sistema de archivos), borra `indice.idx` y reabre `RepositorioArchivo`. La recuperación de la sección 11.7 reconstruye el índice insertando cada registro.
+4. Desde que el primario empieza a enviar la instantánea, encola las replicaciones nuevas para esa réplica y se las envía al terminar, en orden. Cuando la réplica confirma la última, el primario la vuelve a agregar a `al_dia`.
+5. Si no hay primario (por ejemplo, arranque en frío de las dos máquinas), la instancia que está en `al_dia` toma el liderazgo con sus archivos; la otra espera y se resincroniza con ella.
+
+Tamaño: 176 bytes por usuario; 10 000 usuarios son 1,7 MB. Una instantánea completa es más simple y más fácil de probar que enviar solo las diferencias, y a esta escala tarda menos de un segundo.
+
+### 17.5 Casos de Falla del API de Usuarios
+| Qué pasa | Qué hace el sistema | Escrituras | Lecturas |
+|---|---|---|---|
+| Cae la réplica | El primario la saca de `al_dia` en la primera escritura que falla | Siguen (sin copia) | Siguen en el primario |
+| Cae el primario, réplica al día | Su *lease* vence (≤ 10 s); la réplica lo toma con `epoca + 1` | Se rechazan unos 10 a 12 s; HAProxy reintenta las que llegan en ese tiempo | Siguen en la réplica |
+| Cae el primario, réplica fuera de `al_dia` | Nadie puede ser líder hasta que vuelva el primario | Se rechazan (`503`) | Siguen (pueden estar desactualizadas) |
+| Se corta la red entre A y B, MongoDB alcanzable | El primario saca a la réplica de `al_dia` y sigue | Siguen | Siguen |
+| El primario no alcanza la mayoría de MongoDB | Deja de ser primario a los 6 s | Se rechazan | Siguen |
+| Vuelve un nodo caído | Se resincroniza con instantánea (17.4) | — | — |
+
+### 17.6 Idempotencia de `/uso` y Reintentos
+- Streaming genera un UUID por **cada** reserva o liberación de cuota y lo envía como `X-Id-Operacion` en `POST /usuarios/{id}/uso`. Si no recibe respuesta, reintenta hasta 3 veces (esperas de 200, 400 y 800 ms) **con el mismo id**.
+- El primario guarda en memoria una tabla `id_operacion → respuesta` de los últimos 10 minutos (máximo 100 000 entradas). Si llega un id que ya aplicó, devuelve la misma respuesta sin volver a sumar.
+- La tabla se replica junto con cada escritura (17.3) y viaja en la instantánea (17.4), así un nuevo primario también reconoce las operaciones que aplicó el anterior.
+- Sin esta regla, un reintento después de un *timeout* podría reservar la cuota dos veces, o liberar dos veces la de un video borrado.
+
+### 17.7 Endpoints Internos Nuevos
+| Método | Ruta | Descripción |
+|---|---|---|
+| `GET` | `/salud/escritura` | `200` si es primario con *lease* vigente; `503` si no. Solo para HAProxy, sin autenticación, sin datos |
+| `POST` | `/interno/replicacion` | Sección 17.3. `X-Token-Interno` |
+| `GET` | `/interno/instantanea` | Sección 17.4. `X-Token-Interno`. Solo responde el primario |
+
+### 17.8 Diseño de Clases (`tecflix::usuarios`)
+- `IAlmacenLiderazgo` / `AlmacenLiderazgoMongo`: lee y renueva el documento de 17.2. Es la única clase de Usuarios que conoce MongoDB (`mongocxx`).
+- `GestorLiderazgo`: hilo de renovación, rol actual, `epoca`, `puedeEscribir()` (auto-*fencing*) y quitar o agregar nodos a `al_dia`. Recibe el almacén y un reloj monotónico inyectados, para probar los tiempos sin esperar.
+- `IClientePar` / `ClienteParHttp`: envía replicaciones y pide instantáneas al par.
+- `Replicador`: secuencia, `replicacion.dat`, cola de replicaciones durante una instantánea y la aplicación de replicaciones en la réplica (validación de época y secuencia).
+- `TablaOperaciones`: `id_operacion → respuesta`, con vencimiento a los 10 minutos. Segura entre hilos.
+- `ServicioUsuarios` (cambia): recibe el `GestorLiderazgo` y el `Replicador` por el constructor y los usa en cada escritura (17.3). Sus reglas de negocio no cambian.
+- `RepositorioArchivo` (cambia): agrega `aplicarRegistro(const RegistroUsuario&)` (para la réplica), `exportar(std::ostream&)` y `reemplazarCon(const std::filesystem::path&)` (para las instantáneas).
+- `ControladorUsuarios` (cambia): rutas de 17.7 y el código `503 NO_ES_PRIMARIO`.
+- **Pruebas:** `GestorLiderazgo` con un almacén falso y un reloj manual (adquirir, renovar, perder el *lease*, auto-*fencing*, cambio de época); `Replicador` con un par falso (orden, salto de secuencia, época obsoleta, *timeout* → sale de `al_dia`); prueba con dos `ServicioUsuarios` reales en carpetas temporales conectados por HTTP real (escribir en uno, leer en otro, matar el primario, cambio de líder, resincronización); muchos hilos reservando cuota con reintentos y el mismo `id_operacion` (nunca se cuenta dos veces); `AlmacenLiderazgoMongo` contra el MongoDB del CI.
+
+## 18. API de Metadata en la V2.0
+
+Metadata no guarda estado propio: todo está en MongoDB. Para tener redundancia basta con dos instancias detrás de HAProxy (15.2) y el replica set (16). El driver `mongocxx` sigue al primario solo cuando hay una elección.
+
+**Cambios al modelo (amplía la sección 7.1):**
+| Campo | Tipo | Notas |
+|---|---|---|
+| `nodos` | array<string> | Máquinas que tienen el paquete DASH completo (`["A"]`, `["A", "B"]`). Se actualiza con `$addToSet` y `$pull` |
+| `nodo_procesando` | string | Máquina que está transcodificando el video (solo con `estado = "procesando"`) |
+| `latido_procesamiento` | date | Última señal de vida de esa transcodificación (sección 19.4). Se asigna con la hora del servidor de MongoDB |
+
+Ninguno de estos campos se devuelve en el listado público ni se puede cambiar con `PUT` (sigue la regla de 7.2).
+
+**Cambios a los endpoints (amplía la sección 7.2):**
+| Método | Ruta | Autenticación | Descripción |
+|---|---|---|---|
+| `PATCH` | `/videos/{id}` | interno | Acepta además `agregar_nodo`, `quitar_nodo`, `nodo_procesando` y `latido: true` |
+| `GET` | `/interno/videos?estado=&falta_nodo=&latido_antes=&pagina=&limite=` | interno | Listado para la reconciliación de Streaming (19.4). Sin filtro de visibilidad |
+
+**Transición nueva:** `procesando → error` también la puede hacer la reconciliación, con un `PATCH` condicional (`estado = "procesando"` **y** `latido_procesamiento < límite`). Si otra instancia ya lo hizo, responde `409` y la segunda no hace nada; así nunca se libera la cuota dos veces.
+
+## 19. API de Streaming en la V2.0
+
+Las instancias de Streaming no comparten disco. Cada máquina tiene su propio `DIR_VIDEOS` y los paquetes DASH se copian entre ellas.
+
+### 19.1 Copia de Paquetes entre Nodos (replicación por *pull*)
+1. Al terminar de transcodificar bien (sección 6.6, paso 7), el nodo X envía a Metadata `PATCH` con `estado = "listo"` y `agregar_nodo = X` (junto con los campos de la V1.0). El video ya se puede reproducir.
+2. Luego avisa al par: `POST /interno/videos/{id}/replicar` (a `URL_PAR_STREAMING`, sin esperar a que termine).
+3. El par descarga el paquete de X:
+   - `GET /interno/videos/{id}/paquete` devuelve la lista de archivos con sus tamaños;
+   - `GET /interno/videos/{id}/archivos/{nombre}` para cada uno, en flujo (nunca entero en memoria).
+   - Escribe en `<DIR_VIDEOS>/.replicando/{id}/`, verifica que estén todos con su tamaño y luego **renombra** la carpeta a `<DIR_VIDEOS>/{id}/`. Así nunca se sirve un paquete a medias.
+4. Al terminar, el par envía `PATCH` con `agregar_nodo = <par>`.
+5. Si el aviso del paso 2 se pierde (el par estaba caído), la reconciliación (19.4) lo recupera.
+
+**Por qué *pull* y no *push*:** el mismo mecanismo sirve para la copia normal y para ponerse al día cuando un nodo vuelve: el que no tiene el video lo pide. Solo hay un camino de código que probar.
+
+**Costo:** el doble de disco (cada video está en las dos máquinas) y tráfico de LAN después de cada transcodificación. Es el precio de que la reproducción siga si cae una máquina.
+
+### 19.2 Reproducción en un Nodo sin el Video
+Puede pasar en los segundos entre el paso 1 y el 4 de 19.1. Si la verificación de la sección 6.7 dice que el video está `listo` pero la carpeta no existe en el disco local:
+- si el par está en `nodos`, el nodo pide el archivo al par (`GET /interno/videos/{id}/archivos/{nombre}`) y lo sirve en flujo (*proxy* de lectura). No lo guarda: la copia completa la hace 19.1;
+- si no, responde `503` (`SERVICIO_NO_DISPONIBLE`) y el reproductor reintenta (con la otra URL, 15.3).
+
+### 19.3 Eliminación (cambia la sección 6.8)
+Igual que en la V1.0, y además, después de borrar su carpeta, el nodo envía `DELETE /interno/videos/{id}` al par para que borre la suya. Si el par no responde, no es un error: la reconciliación del par borra después las carpetas que ya no existen en Metadata (19.4). Como el registro de Metadata se borra primero, el video deja de ser visible en los dos nodos de inmediato.
+
+### 19.4 Reconciliación (`Reconciliador`)
+Un hilo que corre al arrancar y luego cada 60 s. Todas sus acciones son idempotentes, así que pueden correr en los dos nodos a la vez sin coordinarse:
+1. **Paquetes faltantes:** pide a Metadata los videos `listo` cuyo `nodos` no incluye este nodo (`falta_nodo`) y los copia del par (19.1, paso 3).
+2. **Carpetas huérfanas:** para cada carpeta de `DIR_VIDEOS` con más de 10 minutos de antigüedad, si Metadata responde `404` para ese id, la borra. (La antigüedad evita borrar una subida que todavía no tiene registro.)
+3. **Transcodificaciones interrumpidas:** mientras transcodifica, el nodo envía `PATCH` con `latido: true` cada 30 s. La reconciliación busca videos `procesando` con `latido_procesamiento` de hace más de 5 minutos (su nodo murió a la mitad), los pasa a `error` con `mensaje_error = "El servidor que procesaba el video se detuvo; vuelva a subirlo"` mediante el `PATCH` condicional de la sección 18 y, **solo si ese `PATCH` tuvo éxito**, libera la cuota con un `X-Id-Operacion` derivado del id del video (así, aunque se repita, se libera una sola vez).
+   - El original no se replica (pesa mucho y solo sirve mientras se transcodifica), por eso el usuario tiene que volver a subir el video. Se acepta como limitación documentada.
+4. **Archivos temporales:** borra `.subidas/*.part` y `.replicando/*` con más de 1 hora.
+
+Métrica: `reconciliacion_acciones_total` con la etiqueta `accion` (`copia`, `huerfano`, `interrumpido`, `temporal`).
+
+### 19.5 Endpoints Internos Nuevos (todos con `X-Token-Interno`)
+| Método | Ruta | Descripción |
+|---|---|---|
+| `POST` | `/interno/videos/{id}/replicar` | Encola la copia del paquete desde el par. `202` |
+| `GET` | `/interno/videos/{id}/paquete` | `{"archivos": [{"nombre", "bytes"}]}`. `404` si no lo tiene completo |
+| `GET` | `/interno/videos/{id}/archivos/{nombre}` | El archivo, en flujo. Mismas validaciones de nombre que 8.4 |
+| `DELETE` | `/interno/videos/{id}` | Borra la carpeta local. `204` aunque no existiera |
+
+### 19.6 Diseño de Clases (`tecflix::streaming`)
+- `IClientePar` / `ClienteParHttp`: los endpoints de 19.5 hacia el par.
+- `ReplicadorPaquetes`: cola propia con un hilo (distinta del `PoolTranscodificacion`, para que copiar no espere detrás de una transcodificación), descarga, verificación y renombrado atómico.
+- `Reconciliador`: los cuatro pasos de 19.4. Recibe los clientes, el `GestorAlmacenamiento` y un reloj inyectados.
+- `IClienteMetadata` (cambia): agrega `listarInternos(filtro)`, `agregarNodo`, `quitarNodo`, `latido` y `marcarInterrumpido` (el `PATCH` condicional).
+- `ClienteUsuariosHttp` (cambia): `X-Id-Operacion` y los reintentos de 17.6.
+- `ServicioStreaming` (cambia): latido durante la transcodificación, aviso al par, lectura desde el par (19.2) y eliminación en el par (19.3).
+- **Pruebas:** `ReplicadorPaquetes` con dos carpetas temporales y un par HTTP real (copia completa, archivo truncado, par caído a la mitad: no queda carpeta a medias); `Reconciliador` con *mocks* (cada uno de los cuatro casos y su idempotencia); lectura desde el par.
+
+## 20. Telemetría y Dashboard en la V2.0
+
+- **Collector por máquina:** cada API envía a su `otel-collector` local. Cada collector reenvía los traces y las métricas a los **dos** Aspire (A y B) y expone sus métricas en el puerto 8889. Si un Aspire no responde, el collector descarta esos datos y sigue con el otro.
+- **Prometheus en A y en B:** cada uno lee los **dos** collectors y los **dos** HAProxy (puerto 8404). Así el dashboard sigue funcionando si cae una máquina; los datos de la máquina caída simplemente dejan de llegar (y eso se ve en el dashboard).
+- **Etiqueta de nodo:** los APIs publican `service.instance.id = NODO_ID`; en Prometheus aparece como etiqueta, para comparar A con B en cualquier métrica.
+- **Prometheus con escritura remota** (`--web.enable-remote-write-receiver`) para que k6 envíe sus resultados (sección 23.5) y se vean junto a las métricas del sistema.
+
+**Métricas nuevas:**
+| Métrica | API | Qué muestra |
+|---|---|---|
+| `liderazgo_es_primario` (gauge 0/1) | Usuarios | Quién es primario en cada momento |
+| `liderazgo_cambios_total`, `liderazgo_epoca` | Usuarios | Cambios de líder |
+| `replicacion_usuarios_duracion_ms` (histograma) | Usuarios | Costo de replicar cada escritura |
+| `replicacion_usuarios_fallos_total` | Usuarios | Réplicas que salieron de `al_dia` |
+| `operaciones_repetidas_total` | Usuarios | Reintentos detectados por `X-Id-Operacion` |
+| `paquetes_replicados_total`, `replicacion_paquetes_duracion_seg`, `replicaciones_paquetes_pendientes` | Streaming | Copia de videos entre nodos |
+| `lecturas_desde_par_total` | Streaming | Segmentos servidos con *proxy* desde el par (19.2) |
+| `reconciliacion_acciones_total` (`accion`) | Streaming | Sección 19.4 |
+| `cache_autorizacion_total` (`resultado` = `acierto`/`fallo`) | Streaming | Optimización O1 |
+| `btree_cache_total` (`resultado`) | Usuarios | Optimización O3 |
+| `haproxy_backend_*`, `haproxy_server_status` | HAProxy | Instancias activas, cola, `503` por contrapresión |
+
+`docs/dashboard.md` agrega consultas para: estado de cada instancia según HAProxy, peticiones por nodo, quién es primario, tasa de `503` de HAProxy y tasa de aciertos de cada caché.
+
+## 21. Tabla de Modos de Falla
+
+Resumen para la defensa: qué pasa si se cae cada pieza, con el resto funcionando.
+
+| Cae | Detección | Efecto para el usuario | Recuperación |
+|---|---|---|---|
+| Máquina A completa | HAProxy de B en ~2 s; navegador al primer error de red | Las escrituras de usuarios se rechazan hasta ~12 s si A era primario; las de Metadata, ~10 a 12 s (elección de MongoDB). Subidas en curso hacia A fallan; videos que A estaba transcodificando pasan a `error` a los 5 min (19.4). Reproducción sigue | Automática. Al volver, A se resincroniza (17.4) y copia los videos que le faltan (19.4) |
+| Máquina B completa | Igual que A | Igual que A | Igual que A |
+| Máquina C | — | La web no carga hasta levantarla en A o B (fuera del alcance: el enunciado excluye la web). Los APIs siguen (A y B son mayoría en MongoDB) | Manual: `docker compose up web-app` en otra máquina |
+| Un HAProxy | El navegador y `ClienteHttpInterno` al primer error de conexión | Ninguno visible (un reintento) | Automática |
+| Una instancia de un API | Health check de los dos HAProxy, ~2 s | Peticiones en vuelo a esa instancia fallan; las siguientes van a la otra | Automática |
+| El primario de MongoDB | Driver de MongoDB | Escrituras de Metadata y renovación de *lease* esperan la elección (~10 a 12 s) | Automática |
+| La red entre A y B (MongoDB alcanzable desde ambos) | Replicación falla | Ninguno; la réplica sale de `al_dia` y las copias de videos esperan | Automática al volver la red |
+| Disco lleno en un nodo de Streaming | `/salud` → `503` | HAProxy deja de enviarle tráfico | Manual |
+
+## 22. Optimizaciones de Rendimiento
+
+### 22.1 Método
+1. Ejecutar los escenarios de la sección 23 contra el tag `v1.0` (una máquina) y guardar los resultados como **línea base**.
+2. Para cada optimización, confirmar en el dashboard el síntoma indicado. Si no aparece, se documenta y se reemplaza por otra (la lista tiene 7 para tener margen; se exigen 5).
+3. Implementar con su interruptor, medir **con el interruptor en `0` y en `1`** con el mismo ejecutable, el mismo escenario y la misma máquina (tres repeticiones, se reporta la mediana).
+4. Guardar los resultados en `docs/rendimiento/` (sección 23.7).
+
+### 22.2 Lista
+| # | Optimización | Síntoma esperado en el dashboard V1.0 | Cambio | Interruptor | Cómo se compara |
+|---|---|---|---|---|---|
+| O1 | **Caché de autorización en Streaming** (ya prevista en 6.7) | Cada segmento genera un `GET /videos/{id}` a Metadata; en Aspire, el span de Metadata domina la latencia de cada segmento | `CacheAutorizacion`: LRU de `(id_video, id_usuario) → InfoVideo`, máximo 10 000 entradas, vigencia `CACHE_AUTORIZACION_SEG` (5 s). Solo se guardan respuestas `listo` y `404`. `eliminar` borra la entrada local. Ventana aceptada: un cambio de visibilidad o un borrado hecho en el otro nodo tarda hasta 5 s en verse (tras un borrado los archivos ya no existen, así que responde `404` igual) | `CACHE_AUTORIZACION_SEG=0` | Latencia p95 de segmentos, peticiones por segundo a Metadata, `cache_autorizacion_total` |
+| O2 | **Conexiones persistentes entre APIs** | `ClienteHttpInterno` crea un `httplib::Client` (una conexión TCP nueva) por llamada | Un `httplib::Client` con *keep-alive* por hilo y por URL (`thread_local`), reutilizado entre llamadas | `CONEXIONES_PERSISTENTES=0` | Duración de los spans de cliente en Aspire; latencia de subida y de segmentos |
+| O3 | **Caché de nodos del árbol B** | `btree_lecturas_disco_total / búsquedas` ≈ altura del árbol en cada búsqueda | LRU de `CACHE_BTREE_NODOS` nodos (por defecto 256) en `BTreeIndex`, indexado por offset; escritura directa (*write-through*), así nunca queda desactualizado. Ya está protegido por el mutex del repositorio | `CACHE_BTREE_NODOS=0` | `btree_lecturas_disco_total`, `btree_busqueda_duracion_ms`, latencia de `GET /usuarios/{id}` |
+| O4 | **Índices compuestos para el listado** | `mongo_consulta_duracion_ms` del listado crece con el número de videos; `explain()` muestra `SORT` en memoria y `totalDocsExamined` ≫ `nReturned` | Índices que cubren cada rama del `$or` **y** el orden: `{visibilidad, estado, fecha_carga, _id}` y `{autor_id, fecha_carga, _id}`, y los equivalentes para `titulo` y `autor_nombre` con la collation `es` | `INDICES_LISTADO_V2=0` | `explain("executionStats")` antes y después (se guarda en `docs/rendimiento/`), `mongo_consulta_duracion_ms` con 10 000 videos sembrados |
+| O5 | **Hilos HTTP y contrapresión** | Con carga, `http_duracion_ms` sube mucho más que el tiempo real de trabajo (las peticiones esperan un hilo libre de `httplib`) | `HILOS_HTTP` configurable (`new_task_queue`) y `maxconn` de HAProxy alineado, para que el exceso espere en HAProxy y no en el API | `HILOS_HTTP` = valor por defecto de `httplib` | Curva latencia vs. usuarios concurrentes; punto de rechazo |
+| O6 | **Afinidad por video en HAProxy** | Con dos nodos, la tasa de aciertos de O1 baja a la mitad, porque los segmentos de un mismo video alternan entre nodos | Backend `streaming_reproduccion` con `balance uri depth 2` y `hash-type consistent`: todos los segmentos de un video van al mismo nodo (si cae, se reparten en el otro) | Archivo `haproxy.cfg` alternativo | `cache_autorizacion_total`, latencia p95 de segmentos con dos nodos |
+| O7 | **Compresión del listado** (opcional) | Respuestas grandes de `GET /videos` con `limite=50` | `gzip` en respuestas JSON de más de 1 KB si el cliente envía `Accept-Encoding` (`CPPHTTPLIB_ZLIB_SUPPORT`) | `COMPRIMIR_RESPUESTAS=0` | Bytes transferidos y latencia del listado |
+
+**No se optimiza:** las 100 000 iteraciones de PBKDF2 del inicio de sesión (sección 11.6). Es lento a propósito, por seguridad. La prueba de carga lo mide y lo reporta como límite conocido (el inicio de sesión es la operación más cara por CPU), pero no se reduce.
+
+### 22.3 Pruebas
+Cada caché tiene pruebas de: acierto, fallo, vencimiento (con reloj inyectado), expulsión LRU al llenarse, invalidación, y que con el interruptor en `0` el comportamiento es exactamente el de la V1.0. Para O3 se repiten las pruebas del árbol B de la sección 11.10 con la caché activa (deben dar la misma estructura y los mismos resultados).
+
+## 23. Pruebas de Carga
+
+### 23.1 Herramienta
+**k6** (Grafana), scripts en JavaScript dentro de `pruebas-carga/`. Se eligió porque simula usuarios concurrentes (VUs) con escenarios, tiene umbrales (*thresholds*) que marcan una prueba como fallida y puede enviar sus resultados a Prometheus. k6 **siempre** se ejecuta desde una máquina distinta a A y B (D, o C si no hay D), para no competir por CPU con los APIs.
+
+### 23.2 Datos de Prueba
+`pruebas-carga/sembrar.js` (se ejecuta una vez antes de cada serie) crea:
+- 500 usuarios (`carga_0001` … `carga_0500`, misma clave). Se crean antes porque registrar cuesta un PBKDF2 por usuario;
+- 50 videos públicos `listo`, de 60 s a 720p, subidos por el flujo normal. El video se genera con `ffmpeg -f lavfi -i testsrc2` (no se guardan videos en el repositorio, igual que en 8.5);
+- para O4, `sembrar-metadata.js` inserta además 10 000 documentos directamente en MongoDB.
+
+Cada serie empieza con los mismos datos (`docker compose down -v` y volver a sembrar), para que los resultados se puedan comparar.
+
+### 23.3 Escenarios
+| Script | Simula | Cada VU hace |
+|---|---|---|
+| `navegacion.js` | Usuario que mira el catálogo | `login` una vez; luego, en ciclo: listado (orden y página al azar), detalle, cuota; pausa de 1 a 3 s |
+| `reproduccion.js` | Espectador | Elige un video, pide el manifiesto y luego los segmentos **a ritmo real** (uno cada 4 s, la duración del segmento). Variante `SIN_PAUSA=1` para estrés |
+| `subidas.js` | Usuarios subiendo videos | Sube un video de 5 MB, mide el `202` y espera hasta `listo` (consultando cada 3 s); al final lo borra |
+| `cuota-concurrente.js` | Prueba de corrección | 20 VUs del **mismo** usuario suben a la vez, repartidos entre A y B, con la cuota casi llena. Al final, `usado_bytes ≤ cuota_bytes` y coincide con la suma de los videos que quedaron |
+| `mixto.js` | Uso real | 70 % navegación, 25 % reproducción, 5 % subidas (escenarios de k6 en paralelo) |
+
+### 23.4 Perfiles de Carga
+- **Escalonado** (para encontrar límites): `ramping-vus` con escalones de 10, 25, 50, 100, 200, 400 y 800 VUs, de 2 minutos cada uno. Se detiene solo si los errores superan el 10 % (`abortOnFail`).
+- **Sostenido:** 10 minutos al 80 % del límite encontrado, para ver si se degrada con el tiempo (memoria, cola de transcodificación, disco).
+- **Pico:** de 10 a 400 VUs en 10 s y de vuelta, para ver cómo se recupera.
+
+### 23.5 Criterios y Configuraciones
+**Umbrales** (en cada script):
+- navegación: `p(95) < 500 ms`;
+- segmentos: `p(95) < 1000 ms` (bastante menos que los 4 s de un segmento, para que el reproductor no se quede sin datos);
+- errores (`http_req_failed`) `< 1 %`.
+
+**Definiciones que se reportan:**
+- **Límite de capacidad:** el mayor escalón que cumple todos los umbrales.
+- **Punto de degradación:** el primer escalón en que la p95 supera el doble de la p95 del escalón de 10 VUs.
+- **Punto de rechazo:** el primer escalón con más de 1 % de respuestas `503` de HAProxy (contrapresión, 15.1) o de errores de conexión.
+- Para cada escalón: peticiones por segundo, p50/p95/p99, tasa de error y CPU y memoria de cada máquina (desde Prometheus o `docker stats`).
+
+**Configuraciones** (mismo hardware, mismos datos, mismo ejecutable):
+| Config. | Descripción |
+|---|---|
+| **V1** | Tag `v1.0`, una máquina, sin HAProxy. Línea base |
+| **C1** | V2.0 con un solo nodo: B apagado y HAProxy de A con los servidores de B en `disabled` |
+| **C2** | V2.0 con los dos nodos |
+
+Comparar C1 con C2 da el beneficio de la segunda máquina; comparar V1 con C1 da el costo de la redundancia (replicación, HAProxy) y el efecto de las optimizaciones.
+
+Los resultados de k6 se envían a Prometheus (`k6 run --out experimental-prometheus-rw`) para ver en la misma gráfica la carga y la reacción de cada componente.
+
+### 23.6 Prueba de Failover bajo Carga
+1. `mixto.js` al 50 % del límite de C2, durante 10 minutos.
+2. Al minuto 3, apagar A por completo (`docker compose stop` o desconectar el cable de red, que es más realista).
+3. Al minuto 7, encender A de nuevo.
+4. Medir: errores durante la transición, segundos hasta que la tasa de error vuelve a 0, tiempo de elección de MongoDB, tiempo hasta el nuevo primario de Usuarios (`liderazgo_cambios_total`), tiempo de resincronización de A y videos copiados por la reconciliación.
+5. Repetir apagando B, y apagando el primario de MongoDB.
+
+### 23.7 Documentación de Resultados
+- `pruebas-carga/README.md`: cómo instalar k6, cómo sembrar y cómo ejecutar cada escenario y configuración (comandos exactos).
+- `docs/rendimiento/<fecha>-<escenario>-<config>.json`: salida de `k6 --summary-export`.
+- `docs/rendimiento/maquinas.md`: CPU, RAM, disco, sistema operativo y red de cada máquina.
+- `docs/rendimiento/resultados.md`: tablas con los números de 23.5 y 23.6 y capturas del dashboard. **El análisis y las conclusiones los escribe el equipo en el paper**, sin ayuda de AI (lo exige el enunciado); este archivo solo guarda los datos.
+
+## 24. Integración Continua y Entrega (amplía la sección 10)
+
+Se mantiene `.github/workflows/ci.yml` con un *job* por componente. La V2.0 agrega:
+
+| Job | Qué hace |
+|---|---|
+| `user-api` (cambia) | Instala `libmongoc-dev` y levanta `mongo:7` como servicio (para `AlmacenLiderazgoMongo`). Sigue exigiendo 90 % de cobertura, ahora incluyendo las clases de la sección 17 |
+| `metadata-api`, `streaming-api`, `web-app` | Igual que la V1.0, con las clases nuevas dentro de la cobertura |
+| `imagenes` | `needs` los cuatro anteriores. Construye las imágenes Docker **a partir de los ejecutables que acaban de pasar las pruebas** (`Dockerfile.release`: imagen de ejecución mínima + el binario descargado del *artifact*) y las publica en `ghcr.io/isaacar12/tecflix-<componente>` con la etiqueta del commit y, en `main`, `latest` |
+| `funcionales` | `needs: imagenes`. Levanta `despliegue/dos-nodos-local.compose.yml` (sección 25.1) y ejecuta Playwright. Publica el reporte HTML y los *traces* de Playwright como *artifact* |
+| `carga-humo` | `needs: imagenes`. Ejecuta cada script de k6 con 5 VUs durante 30 s. **No** mide rendimiento (el runner de GitHub no es representativo); solo verifica que los scripts siguen funcionando |
+| `release` | Solo con tags `v2.*`. Crea un *GitHub Release* con los ejecutables (`.tar.gz` por API), `despliegue/` completo y la versión de las imágenes. Es lo que se descarga en la revisión |
+
+**Ejecución en la revisión:** en A, B y C se descarga `despliegue/` del Release, se completa `nodo-a.env`, `nodo-b.env` o `web.env` y se ejecuta `docker compose -f nodo.compose.yml --env-file nodo-a.env up -d`. Las imágenes vienen de GHCR, así que no se compila nada en la revisión y lo que corre es exactamente lo que pasó el CI.
+
+## 25. Pruebas Funcionales (Playwright)
+
+### 25.1 Entorno
+- Proyecto aparte en `pruebas-funcionales/` (TypeScript, `@playwright/test`), con su propio `package.json`.
+- `despliegue/dos-nodos-local.compose.yml` simula A y B en una sola máquina (dos redes de Docker, dos de cada API, dos HAProxy y un replica set de tres miembros). **Solo para el CI y para desarrollo**; la revisión usa máquinas reales (sección 14).
+- `CUOTA_POR_DEFECTO_BYTES` pequeña (20 MB) en ese entorno, para probar la cuota excedida sin archivos enormes.
+- Los videos de prueba se generan en `globalSetup` con `ffmpeg -f lavfi` (5 s, 360p).
+- Selectores por rol y etiqueta (`getByRole`, `getByLabel`), que ya existen por la sección 12.5. No se agregan `data-testid` salvo donde no haya otra forma.
+- Navegador: Chromium. Cada prueba crea sus propios usuarios (nombres aleatorios) para que se puedan ejecutar en paralelo.
+
+### 25.2 Casos
+| Archivo | Casos |
+|---|---|
+| `ingreso.spec.ts` | Registro e inicio automático de sesión; inicio de sesión con clave incorrecta (mensaje del API); nombre repetido (`409`); validaciones del cliente; cerrar sesión; ruta protegida redirige a `/ingresar` |
+| `videos.spec.ts` | Subir un video → aparece `procesando` → pasa a `listo`; reproducir (el `<video>` avanza: `currentTime > 1`); editar título y etiquetas; eliminar con confirmación; la cuota baja al subir y sube al eliminar |
+| `visibilidad.spec.ts` | Video privado: otro usuario no lo ve en la lista ni en `/videos/:id` (mensaje de "no existe o no tienes acceso"); al hacerlo público, sí lo ve; no ve "Editar" ni "Eliminar" |
+| `listado.spec.ts` | Orden por título, autor y fecha en los dos sentidos; paginación y cambio de tamaño de página (vuelve a la página 1) |
+| `cuota.spec.ts` | Archivo más grande que la cuota: aviso antes de enviar; dos subidas que juntas superan la cuota: una es rechazada con el mensaje del API |
+| `failover.spec.ts` | Con la sesión iniciada, se detiene el HAProxy de A (`docker compose stop`): la lista y la reproducción siguen; se detiene el `user-api` primario: después de unos segundos se puede iniciar sesión y subir. Solo corre si `TECFLIX_PRUEBAS_FAILOVER=1` (en el CI sí) |
+
+## 26. Estructura del Repositorio en la V2.0 (amplía la sección 10)
+```
+tecflix-project/
+├── SPEC.md
+├── docker-compose.yml                 (V1.0: una máquina, se conserva para desarrollo)
+├── despliegue/
+│   ├── nodo.compose.yml               (A y B)
+│   ├── web.compose.yml                (C: web-app + mongo-c)
+│   ├── dos-nodos-local.compose.yml    (CI y desarrollo)
+│   ├── nodo-a.env.ejemplo, nodo-b.env.ejemplo, web.env.ejemplo
+│   ├── haproxy/haproxy.cfg, haproxy/haproxy-afinidad.cfg (O6)
+│   ├── mongo/iniciar-replica.js
+│   └── README.md                      (paso a paso para montar las tres máquinas)
+├── common/          (+ failover en ClienteHttpInterno, conexiones persistentes, HILOS_HTTP)
+├── user-api/        (+ liderazgo, replicación, instantáneas, tabla de operaciones, caché del árbol B)
+├── metadata-api/    (+ campos de nodos, endpoints internos, índices V2)
+├── streaming-api/   (+ caché de autorización, replicación de paquetes, reconciliación)
+├── web-app/         (+ listas de URL y failover)
+├── pruebas-funcionales/   (Playwright)
+├── pruebas-carga/         (k6: sembrar, escenarios, README)
+└── docs/
+    ├── redundancia.md     (secciones 14 a 21 explicadas con ejemplos y cómo demostrar cada falla)
+    ├── rendimiento/       (datos de las secciones 22 y 23)
+    └── dashboard.md       (+ consultas de la sección 20)
+```
+
+### 26.1 Orden de Implementación Sugerido
+Cada fase deja el sistema funcionando y termina con su PR revisado.
+1. **Scripts de carga y línea base** (23): primero, contra `v1.0`, porque sin la línea base no hay "antes" para el paper.
+2. **Infraestructura:** replica set de MongoDB, HAProxy, `nodo.compose.yml`, dos instancias de Metadata. Es la parte más fácil de hacer redundante y valida la red entre máquinas.
+3. **Failover en los clientes** (15.3): `ClienteHttpInterno` y la web.
+4. **Usuarios primario/réplica** (17): la parte más delicada; empezar por `GestorLiderazgo` y sus pruebas.
+5. **Streaming** (19): replicación de paquetes y luego reconciliación.
+6. **Optimizaciones** (22), una por PR, cada una con su medición.
+7. **Playwright** (25) y los *jobs* nuevos del CI (24). Las pruebas de `ingreso` y `videos` se pueden escribir desde la fase 2.
+8. **Pruebas de carga finales** (C1, C2 y failover) y `docs/rendimiento/`.
+
+Las fases 4 y 5 son independientes y las pueden hacer dos personas en paralelo después de la fase 3.
+
+### 26.2 Instrucciones para el Asistente de IA (V2.0)
+- Siguen vigentes las reglas de la sección 5 (C++17, CMake, nombres y comentarios en español).
+- Ningún cambio de la V2.0 puede romper un contrato de las secciones 6 a 12 que no esté marcado como "cambia" en esta parte.
+- Toda clase nueva lleva su interfaz cuando tiene una dependencia externa (red, MongoDB, reloj, disco), para poder probarla con *mocks* o implementaciones falsas, igual que en la V1.0.
+- Los tiempos (*leases*, latidos, vencimientos de caché) se prueban con relojes inyectados, nunca con `sleep`.
+- El paper de la V2.0 no se genera con AI (lo exige el enunciado). El asistente solo produce código, configuración, scripts y los datos de `docs/rendimiento/`.
