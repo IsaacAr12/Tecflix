@@ -40,7 +40,7 @@ jobs:
       - name: Cobertura (mínimo 90 %)
         run: >
           gcovr -r . --filter 'metadata-api/src/' --filter 'common/src/' --exclude '.*main\.cpp'
-          --fail-under-line 90 --print-summary --lcov cobertura-metadata.info build-cov
+          --gcov-ignore-parse-errors negative_hits.warn_once_per_file --fail-under-line 90 --print-summary --lcov cobertura-metadata.info build-cov
 
       - name: Compilar ejecutable final
         run: |
@@ -83,7 +83,7 @@ jobs:
       - name: Cobertura (mínimo 90 %)
         run: >
           gcovr -r . --filter 'streaming-api/src/' --filter 'common/src/' --exclude '.*main\.cpp'
-          --fail-under-line 90 --print-summary --lcov cobertura-streaming.info build-cov
+          --gcov-ignore-parse-errors negative_hits.warn_once_per_file --fail-under-line 90 --print-summary --lcov cobertura-streaming.info build-cov
 
       - name: Compilar ejecutable final
         run: |
@@ -126,7 +126,7 @@ jobs:
       - name: Cobertura (mínimo 90 %)
         run: >
           gcovr -r . --filter 'user-api/src/' --filter 'common/src/' --exclude '.*main\.cpp'
-          --fail-under-line 90 --print-summary --lcov cobertura-usuarios.info build-cov
+          --gcov-ignore-parse-errors negative_hits.warn_once_per_file --fail-under-line 90 --print-summary --lcov cobertura-usuarios.info build-cov
 
       - name: Compilar ejecutable final
         run: |

@@ -8,7 +8,9 @@ option(TECFLIX_COBERTURA "Instrumentar el código propio para medir cobertura (g
 # Aplica las opciones de cobertura solo a los objetivos propios, no a las dependencias.
 function(tecflix_cobertura objetivo)
     if(TECFLIX_COBERTURA)
-        target_compile_options(${objetivo} PRIVATE --coverage -O0 -g)
+        # -fprofile-update=atomic: con pruebas que usan hilos, los contadores normales de gcov pueden
+        # quedar negativos y gcovr falla ("negative hit value").
+        target_compile_options(${objetivo} PRIVATE --coverage -fprofile-update=atomic -O0 -g)
         target_link_options(${objetivo} PUBLIC --coverage)
     endif()
 endfunction()

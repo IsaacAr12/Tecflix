@@ -91,7 +91,7 @@ cmake -S user-api -B build-usuarios -DTECFLIX_COBERTURA=ON
 cmake --build build-usuarios -j"$(nproc)"
 ctest --test-dir build-usuarios --output-on-failure
 gcovr -r . --filter 'user-api/src/' --filter 'common/src/' --exclude '.*main\.cpp' \
-  --fail-under-line 90 --print-summary build-usuarios
+  --gcov-ignore-parse-errors negative_hits.warn_once_per_file --fail-under-line 90 --print-summary build-usuarios
 ```
 
 Con Docker: `docker compose up --build user-api`.
