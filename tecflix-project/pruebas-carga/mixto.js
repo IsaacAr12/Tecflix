@@ -27,6 +27,9 @@ export const options = {
     'http_req_duration{tipo:navegacion}': ['p(95)<500'],
     'http_req_duration{operacion:segmento}': ['p(95)<1000'],
     http_req_failed: umbralErrores(),
+    // Solo para que el resumen exporte cuántos 503 (HAProxy) y errores de conexión hubo (SPEC 23.5).
+    'http_reqs{status:503}': ['count>=0'],
+    'http_reqs{status:0}': ['count>=0'],
   },
 };
 
