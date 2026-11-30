@@ -1,0 +1,42 @@
+# OpenTelemetry Collector de la V2.0 (SPEC 20): uno por máquina de APIs. Recibe los datos
+# de los APIs de su máquina y los envía a los DOS Aspire (A y B). Cada exportador tiene su
+# propia cola: si un Aspire no responde, sus datos se descartan y el otro sigue recibiendo.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  otlp/aspire-a:
+    endpoint: ${env:IP_NODO_A}:18889
+    tls:
+      insecure: true
+    retry_on_failure:
+      max_elapsed_time: 30s
+  otlp/aspire-b:
+    endpoint: ${env:IP_NODO_B}:18889
+    tls:
+      insecure: true
+    retry_on_failure:
+      max_elapsed_time: 30s
+  # Las métricas quedan en el puerto 8889 para los Prometheus de A y de B. La etiqueta
+  # "instance" sale de service.instance.id (= NODO_ID) y "job" de service.name.
+  prometheus:
+    endpoint: 0.0.0.0:8889
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/aspire-a, otlp/aspire-b]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp/aspire-a, otlp/aspire-b, prometheus]

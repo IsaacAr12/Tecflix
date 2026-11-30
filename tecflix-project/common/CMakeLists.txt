@@ -2,6 +2,8 @@
 # configuración, telemetría y cliente HTTP entre APIs.
 include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/dependencias.cmake)
+# zlib del sistema (zlib1g-dev) para la compresión gzip de respuestas (SPEC 22, O7).
+find_package(ZLIB REQUIRED)
 
 option(TECFLIX_COBERTURA "Instrumentar el código propio para medir cobertura (gcov/lcov)" OFF)
 
@@ -32,6 +34,7 @@ target_link_libraries(tecflix_common PUBLIC
     opentelemetry_resources
     opentelemetry_exporter_otlp_http
     opentelemetry_exporter_otlp_http_metric
+    ZLIB::ZLIB
 )
 target_compile_features(tecflix_common PUBLIC cxx_std_17)
 target_compile_options(tecflix_common PRIVATE -Wall -Wextra)

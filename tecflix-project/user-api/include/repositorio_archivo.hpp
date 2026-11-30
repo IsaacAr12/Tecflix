@@ -25,7 +25,8 @@ class RepositorioArchivo : public IRepositorioUsuarios {
 public:
     // Crea la carpeta y los archivos si no existen. Lanza ErrorAlmacenamiento si alguno de los
     // archivos existe pero no es válido.
-    explicit RepositorioArchivo(const std::string& directorio);
+    // capacidadCacheBTree: nodos del árbol B en memoria (O3, CACHE_BTREE_NODOS); 0 = sin caché.
+    explicit RepositorioArchivo(const std::string& directorio, size_t capacidadCacheBTree = 0);
 
     Usuario crear(const Usuario& usuario) override;
     std::optional<Usuario> obtenerPorId(uint32_t id) override;

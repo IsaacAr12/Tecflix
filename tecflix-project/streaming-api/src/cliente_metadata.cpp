@@ -13,8 +13,9 @@ void exigirIdValido(const std::string& id) {
 
 }  // namespace
 
-ClienteMetadataHttp::ClienteMetadataHttp(std::string url, std::string tokenInterno)
-    : http_(std::move(url), std::move(tokenInterno), "API de metadata") {}
+ClienteMetadataHttp::ClienteMetadataHttp(const std::string& url, std::string tokenInterno,
+                                         ClienteHttpInterno::Opciones opciones)
+    : http_(url, std::move(tokenInterno), "API de metadata", std::move(opciones)) {}
 
 std::string ClienteMetadataHttp::crear(const nlohmann::json& datos) {
     const httplib::Response res = http_.post("/videos", datos);

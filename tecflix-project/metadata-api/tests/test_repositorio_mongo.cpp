@@ -7,6 +7,9 @@
 #include <mongocxx/client.hpp>
 #include <mongocxx/instance.hpp>
 #include <mongocxx/uri.hpp>
+#include <set>
+#include <string>
+#include <vector>
 
 #include "repositorio_mongo.hpp"
 #include "servicio_metadata.hpp"
@@ -163,6 +166,43 @@ TEST_F(RepositorioMongoTest, ListarFiltraOrdenaYPagina) {
     consulta.pagina = 1;
     consulta.limite = 10;
     EXPECT_EQ(repositorio->listar(consulta).total, 3);
+}
+
+// O4 (SPEC 22): los índices del listado se crean, el listado da lo mismo con y sin ellos,
+// y con el interruptor apagado se borran (para medir la V1.0 con los mismos datos).
+TEST_F(RepositorioMongoTest, IndicesDelListadoV2) {
+    auto nombresActuales = [this] {
+        mongocxx::client cliente{mongocxx::uri{uri}};
+        std::set<std::string> nombres;
+        for (const auto& indice : cliente[baseDatos]["videos"].list_indexes()) {
+            nombres.insert(std::string(indice["name"].get_string().value));
+        }
+        return nombres;
+    };
+    const std::vector<std::string> esperados = RepositorioMongo::nombresIndicesListado();
+    ASSERT_EQ(esperados.size(), 6u);
+    for (const auto& nombre : esperados) EXPECT_EQ(nombresActuales().count(nombre), 1u) << nombre;
+
+    nuevo(1, "b", Visibilidad::Publico, EstadoVideo::Listo, 2000);
+    nuevo(1, "a", Visibilidad::Privado, EstadoVideo::Listo, 1000);
+    nuevo(2, "c", Visibilidad::Publico, EstadoVideo::Listo, 3000);
+    ConsultaListado consulta;
+    consulta.solicitanteId = 1;
+    consulta.orden = CampoOrden::Fecha;
+    consulta.ascendente = false;
+    const PaginaVideos conIndices = repositorio->listar(consulta);
+
+    repositorio->asegurarIndices(false);
+    repositorio->asegurarIndices(false);  // idempotente aunque ya no existan
+    for (const auto& nombre : esperados) EXPECT_EQ(nombresActuales().count(nombre), 0u) << nombre;
+    const PaginaVideos sinIndices = repositorio->listar(consulta);
+    ASSERT_EQ(conIndices.total, 3);
+    ASSERT_EQ(sinIndices.total, 3);
+    for (size_t i = 0; i < 3; ++i) EXPECT_EQ(conIndices.videos[i].titulo, sinIndices.videos[i].titulo);
+    EXPECT_EQ(conIndices.videos[0].titulo, "c");
+
+    repositorio->asegurarIndices(true);
+    for (const auto& nombre : esperados) EXPECT_EQ(nombresActuales().count(nombre), 1u) << nombre;
 }
 
 TEST_F(RepositorioMongoTest, ServicioSobreMongo) {

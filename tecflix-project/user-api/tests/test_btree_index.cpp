@@ -402,3 +402,78 @@ TEST(BTreeIndexTest, ValidarEstructuraDetectaHijosFaltantesEnNodoInterno) {
     BTreeIndex indice(archivo);
     EXPECT_FALSE(indice.validarEstructura());
 }
+
+// ---------------------------------------------------------------------------
+// Optimización O3 (SPEC 22.3): caché LRU de nodos. Se repiten las pruebas del árbol con la
+// caché activa (incluida una caché diminuta, que expulsa nodos todo el tiempo) y se exige
+// que el archivo resultante sea idéntico byte a byte al de la V1.0.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string contenidoDe(const std::string& archivo) {
+    std::ifstream entrada(archivo, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(entrada), std::istreambuf_iterator<char>());
+}
+
+}  // namespace
+
+class BTreeIndexConCache : public ::testing::TestWithParam<size_t> {};
+
+TEST_P(BTreeIndexConCache, MismaEstructuraYResultadosQueSinCache) {
+    CarpetaTemporal carpeta;
+    const std::string sinCache = carpeta.archivo("sin_cache.idx");
+    const std::string conCache = carpeta.archivo("con_cache.idx");
+    const std::vector<uint32_t> ids = idsAleatorios(3000, 2103);
+    {
+        BTreeIndex v1(sinCache);
+        BTreeIndex v2(conCache, GetParam());
+        insertarTodos(v1, ids);
+        insertarTodos(v2, ids);
+        EXPECT_FALSE(v2.insertar(ids.front(), 1));  // repetido, igual que en la V1.0
+        EXPECT_TRUE(v2.validarEstructura());
+        EXPECT_EQ(v2.contarClaves(), 3000u);
+        EXPECT_EQ(v2.altura(), v1.altura());
+        verificarContiene(v2, 3000);
+        EXPECT_FALSE(v2.buscar(3001).has_value());
+        EXPECT_LE(v2.nodosEnCache(), GetParam());
+    }
+    EXPECT_EQ(contenidoDe(conCache), contenidoDe(sinCache));
+
+    // Al reabrir (caché vacía) los datos siguen ahí.
+    BTreeIndex reabierto(conCache, GetParam());
+    verificarContiene(reabierto, 3000);
+}
+
+INSTANTIATE_TEST_SUITE_P(Capacidades, BTreeIndexConCache, ::testing::Values(size_t{1}, size_t{4}, size_t{256}));
+
+TEST(BTreeIndexCache, UnaBusquedaRepetidaNoLeeElDisco) {
+    CarpetaTemporal carpeta;
+    BTreeIndex indice(carpeta.archivo("indice.idx"), 256);
+    insertarTodos(indice, idsAscendentes(500));
+    ASSERT_GE(indice.altura(), 3);
+
+    BTreeIndex reabierto(carpeta.archivo("indice.idx"), 256);
+    reabierto.buscar(250);
+    const uint64_t lecturas = reabierto.lecturasDesdeDisco();
+    EXPECT_GE(lecturas, 3u);  // la primera vez baja por el disco desde la raíz
+    reabierto.buscar(250);
+    reabierto.buscar(251);  // camino casi igual: la raíz y los niveles altos ya están en memoria
+    EXPECT_LE(reabierto.lecturasDesdeDisco(), lecturas + 1);
+
+    // Sin caché, cada búsqueda vuelve a leer todo el camino (comportamiento de la V1.0).
+    BTreeIndex sinCache(carpeta.archivo("indice.idx"));
+    sinCache.buscar(250);
+    const uint64_t primera = sinCache.lecturasDesdeDisco();
+    sinCache.buscar(250);
+    EXPECT_EQ(sinCache.lecturasDesdeDisco(), 2 * primera);
+    EXPECT_EQ(sinCache.nodosEnCache(), 0u);
+}
+
+TEST(BTreeIndexCache, LaCacheSeLlenaHastaSuCapacidad) {
+    CarpetaTemporal carpeta;
+    BTreeIndex indice(carpeta.archivo("indice.idx"), 3);
+    insertarTodos(indice, idsAscendentes(200));
+    EXPECT_EQ(indice.nodosEnCache(), 3u);
+    verificarContiene(indice, 200);
+}

@@ -1,0 +1,34 @@
+# Tecflix V2.0: máquina de apoyo C (SPEC 14.1): la aplicación web y el tercer miembro del
+# replica set (prioridad 0: vota y guarda copia, nunca es primario).
+#   docker compose -f web.compose.yml --env-file web.env up -d
+name: tecflix-web
+
+services:
+  web-app:
+    restart: unless-stopped
+    image: ${REGISTRO:-ghcr.io/isaacar12}/tecflix-web-app:${VERSION:-latest}
+    build:
+      context: ../web-app
+    environment:
+      # URL que usa el NAVEGADOR: los dos HAProxy, para el failover de la sección 15.3.
+      URL_API_USUARIOS: "http://${IP_NODO_A:?}:8081,http://${IP_NODO_B:?}:8081"
+      URL_API_METADATA: "http://${IP_NODO_A}:8082,http://${IP_NODO_B}:8082"
+      URL_API_STREAMING: "http://${IP_NODO_A}:8083,http://${IP_NODO_B}:8083"
+    ports:
+      - "5173:5173"
+
+  mongo:
+    restart: unless-stopped
+    image: mongo:7
+    command: ["--replSet", "rs-tecflix", "--bind_ip_all"]
+    volumes:
+      - mongo_datos:/data/db
+    ports:
+      - "27017:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  mongo_datos:

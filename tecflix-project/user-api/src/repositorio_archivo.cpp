@@ -21,9 +21,9 @@ fs::path prepararDirectorio(const std::string& directorio) {
 
 }  // namespace
 
-RepositorioArchivo::RepositorioArchivo(const std::string& directorio)
+RepositorioArchivo::RepositorioArchivo(const std::string& directorio, size_t capacidadCacheBTree)
     : rutaDatos_((prepararDirectorio(directorio) / "usuarios.dat").string()),
-      indice_((fs::path(directorio) / "indice.idx").string()) {
+      indice_((fs::path(directorio) / "indice.idx").string(), capacidadCacheBTree) {
     abrirArchivoDatos();
     recorrerRegistros();
 }

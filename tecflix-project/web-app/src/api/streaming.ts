@@ -1,17 +1,18 @@
 // API de Streaming (SPEC 6.6, 6.7, 6.8 y 8.2).
-import { leerConfiguracion } from "../config";
 import type { DatosVideo, RespuestaSubida } from "../tipos";
+import { urlActiva } from "./failover";
 import { ErrorApi, errorDeRespuesta, leerJson, pedir } from "./http";
 
 export const MENSAJE_CONEXION_CORTADA =
   "La conexión se cerró antes de terminar. El archivo pudo superar su cuota o el tamaño máximo permitido, o el servidor no responde.";
 
+// Con el HAProxy activo; el reproductor agrega las URL equivalentes del otro (SPEC 15.3).
 export function urlManifiesto(idVideo: string): string {
-  return `${leerConfiguracion().urlStreaming}/videos/${encodeURIComponent(idVideo)}/manifest.mpd`;
+  return `${urlActiva("streaming")}/videos/${encodeURIComponent(idVideo)}/manifest.mpd`;
 }
 
 export function eliminarVideo(idVideo: string, usuarioId: number): Promise<void> {
-  return pedir<void>(`${leerConfiguracion().urlStreaming}/videos/${encodeURIComponent(idVideo)}`, {
+  return pedir<void>("streaming", `/videos/${encodeURIComponent(idVideo)}`, {
     metodo: "DELETE",
     usuarioId,
   });
@@ -27,12 +28,14 @@ export interface PeticionSubida {
 }
 
 // Se usa XMLHttpRequest porque fetch no informa el avance de una subida (SPEC 12.4).
+// La subida va al HAProxy activo y no se repite sola si se corta (SPEC 15.3): el archivo puede
+// ser grande y el usuario decide si la vuelve a enviar.
 // Los campos de texto van ANTES que el archivo: Streaming valida lo anterior antes de recibir el video.
 export function subirVideo(peticion: PeticionSubida): Promise<RespuestaSubida> {
   const { datos, archivo, usuarioId, alProgresar, signal } = peticion;
   return new Promise<RespuestaSubida>((resolver, rechazar) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${leerConfiguracion().urlStreaming}/videos`);
+    xhr.open("POST", `${urlActiva("streaming")}/videos`);
     xhr.setRequestHeader("X-Usuario-Id", String(usuarioId));
 
     xhr.upload.onprogress = (evento) => {

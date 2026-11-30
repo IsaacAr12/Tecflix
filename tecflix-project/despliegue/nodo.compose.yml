@@ -1,0 +1,192 @@
+# Tecflix V2.0: máquina de APIs (A o B), SPEC 14.
+#   docker compose -f nodo.compose.yml --env-file nodo-a.env up -d     (en A)
+#   docker compose -f nodo.compose.yml --env-file nodo-b.env up -d     (en B)
+# Las imágenes se descargan de GHCR (SPEC 24). Para compilarlas en la máquina, agregar --build.
+# Los pasos completos (orden de arranque, replica set, firewall) están en README.md.
+name: tecflix
+
+x-reinicio: &reinicio
+  restart: unless-stopped
+
+services:
+  haproxy:
+    <<: *reinicio
+    image: haproxy:3.0
+    environment:
+      USUARIOS_A: "${IP_NODO_A:?}:9081"
+      USUARIOS_B: "${IP_NODO_B:?}:9081"
+      METADATA_A: "${IP_NODO_A}:9082"
+      METADATA_B: "${IP_NODO_B}:9082"
+      STREAMING_A: "${IP_NODO_A}:9083"
+      STREAMING_B: "${IP_NODO_B}:9083"
+      MAXCONN_API: "${MAXCONN_API:-16}"
+      ORIGEN_APP_WEB: "${ORIGEN_APP_WEB:?}"
+      AFINIDAD_VIDEO: "${AFINIDAD_VIDEO:-1}"
+      MODO_ACTIVO_PASIVO: "${MODO_ACTIVO_PASIVO:-0}"
+    volumes:
+      - ./haproxy:/usr/local/etc/haproxy:ro
+    ports:
+      - "8081:8081"
+      - "8082:8082"
+      - "8083:8083"
+      - "8404:8404"   # estadísticas y /metrics para Prometheus
+
+  user-api:
+    <<: *reinicio
+    image: ${REGISTRO:-ghcr.io/isaacar12}/tecflix-user-api:${VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: user-api/Dockerfile
+    environment:
+      PUERTO: "9081"
+      NODO_ID: "${NODO_ID:?}"
+      TOKEN_INTERNO: "${TOKEN_INTERNO:?}"
+      ORIGEN_APP_WEB: "${ORIGEN_APP_WEB}"
+      DIR_DATOS_USUARIOS: /datos/usuarios
+      CUOTA_POR_DEFECTO_BYTES: "${CUOTA_POR_DEFECTO_BYTES:-1073741824}"
+      # SPEC 17: liderazgo con lease en MongoDB y replicación directa al par.
+      URI_MONGO: &uri_mongo "mongodb://${IP_NODO_A}:27017,${IP_NODO_B}:27017,${IP_NODO_C:?}:27017/?replicaSet=rs-tecflix&w=majority&readConcernLevel=majority&retryWrites=true&serverSelectionTimeoutMS=5000"
+      BD_MONGO: tecflix
+      URL_PAR_USUARIOS: "http://${IP_PAR:?}:9081"
+      LIDERAZGO_LEASE_SEG: "${LIDERAZGO_LEASE_SEG:-10}"
+      LIDERAZGO_RENOVAR_SEG: "${LIDERAZGO_RENOVAR_SEG:-2}"
+      HILOS_HTTP: "${HILOS_HTTP:-16}"
+      CACHE_BTREE_NODOS: "${CACHE_BTREE_NODOS:-256}"
+      COMPRIMIR_RESPUESTAS: "${COMPRIMIR_RESPUESTAS:-1}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_RESOURCE_ATTRIBUTES: "service.instance.id=${NODO_ID}"
+    volumes:
+      - usuarios_datos:/datos/usuarios
+    ports:
+      - "9081:9081"
+    depends_on:
+      - otel-collector
+
+  metadata-api:
+    <<: *reinicio
+    image: ${REGISTRO:-ghcr.io/isaacar12}/tecflix-metadata-api:${VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: metadata-api/Dockerfile
+    environment:
+      PUERTO: "9082"
+      NODO_ID: "${NODO_ID}"
+      URI_MONGO: *uri_mongo
+      BD_MONGO: tecflix
+      TOKEN_INTERNO: "${TOKEN_INTERNO}"
+      ORIGEN_APP_WEB: "${ORIGEN_APP_WEB}"
+      HILOS_HTTP: "${HILOS_HTTP:-16}"
+      INDICES_LISTADO_V2: "${INDICES_LISTADO_V2:-1}"
+      COMPRIMIR_RESPUESTAS: "${COMPRIMIR_RESPUESTAS:-1}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_RESOURCE_ATTRIBUTES: "service.instance.id=${NODO_ID}"
+    ports:
+      - "9082:9082"
+    depends_on:
+      - otel-collector
+
+  streaming-api:
+    <<: *reinicio
+    image: ${REGISTRO:-ghcr.io/isaacar12}/tecflix-streaming-api:${VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: streaming-api/Dockerfile
+    environment:
+      PUERTO: "9083"
+      NODO_ID: "${NODO_ID}"
+      # SPEC 15.3: primero el HAProxy local y, si no responde, el del par.
+      URL_API_USUARIOS: "http://haproxy:8081,http://${IP_PAR}:8081"
+      URL_API_METADATA: "http://haproxy:8082,http://${IP_PAR}:8082"
+      URL_PAR_STREAMING: "http://${IP_PAR}:9083"
+      TOKEN_INTERNO: "${TOKEN_INTERNO}"
+      ORIGEN_APP_WEB: "${ORIGEN_APP_WEB}"
+      HILOS_HTTP: "${HILOS_HTTP:-16}"
+      HILOS_TRANSCODIFICACION: "${HILOS_TRANSCODIFICACION:-1}"
+      CACHE_AUTORIZACION_SEG: "${CACHE_AUTORIZACION_SEG:-5}"
+      CONEXIONES_PERSISTENTES: "${CONEXIONES_PERSISTENTES:-1}"
+      COMPRIMIR_RESPUESTAS: "${COMPRIMIR_RESPUESTAS:-1}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_RESOURCE_ATTRIBUTES: "service.instance.id=${NODO_ID}"
+    volumes:
+      - videos:/datos/videos
+    ports:
+      - "9083:9083"
+    depends_on:
+      - haproxy
+      - otel-collector
+
+  # Miembro del replica set rs-tecflix (SPEC 16). Prioridad 1 en A y en B.
+  mongo:
+    <<: *reinicio
+    image: mongo:7
+    command: ["--replSet", "rs-tecflix", "--bind_ip_all"]
+    volumes:
+      - mongo_datos:/data/db
+      - ./mongo:/iniciar:ro
+    ports:
+      - "27017:27017"
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      retries: 10
+
+  # Se ejecuta UNA sola vez, en A, cuando los tres mongo están arriba:
+  #   docker compose -f nodo.compose.yml --env-file nodo-a.env --profile iniciar run --rm iniciar-replica
+  iniciar-replica:
+    image: mongo:7
+    profiles: ["iniciar"]
+    environment:
+      IP_NODO_A: "${IP_NODO_A}"
+      IP_NODO_B: "${IP_NODO_B}"
+      IP_NODO_C: "${IP_NODO_C}"
+    volumes:
+      - ./mongo:/iniciar:ro
+    entrypoint: ["mongosh", "--quiet", "--host", "mongo", "--file", "/iniciar/iniciar-replica.js"]
+    depends_on:
+      mongo:
+        condition: service_healthy
+
+  # --- Telemetría (SPEC 20): un collector por máquina que envía a los DOS Aspire ---------
+  aspire-dashboard:
+    <<: *reinicio
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.0
+    environment:
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    ports:
+      - "18888:18888"   # interfaz
+      - "18889:18889"   # OTLP (lo usan los collectors de A y de B)
+
+  otel-collector:
+    <<: *reinicio
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    command: ["--config=/etc/otelcol/config.yaml"]
+    environment:
+      IP_NODO_A: "${IP_NODO_A}"
+      IP_NODO_B: "${IP_NODO_B}"
+    volumes:
+      - ./otel/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "8889:8889"     # métricas para los Prometheus de A y de B
+
+  prometheus:
+    <<: *reinicio
+    image: prom/prometheus:v3.0.1
+    # Prometheus no expande variables en su configuración: se reemplazan las IP al arrancar.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        sed -e 's/IP_NODO_A/${IP_NODO_A}/g' -e 's/IP_NODO_B/${IP_NODO_B}/g'
+        /etc/prometheus/prometheus.plantilla.yml > /prometheus/prometheus.yml &&
+        exec /bin/prometheus --config.file=/prometheus/prometheus.yml --storage.tsdb.path=/prometheus
+        --web.enable-remote-write-receiver
+    volumes:
+      - ./prometheus/prometheus.plantilla.yml:/etc/prometheus/prometheus.plantilla.yml:ro
+      - prometheus_datos:/prometheus
+    ports:
+      - "9090:9090"
+
+volumes:
+  usuarios_datos:
+  videos:
+  mongo_datos:
+  prometheus_datos:

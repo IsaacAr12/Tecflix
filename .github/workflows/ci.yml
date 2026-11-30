@@ -27,7 +27,7 @@ jobs:
       - name: Dependencias del sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y libmongoc-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev gcovr
+          sudo apt-get install -y libmongoc-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev gcovr
 
       - name: Compilar con cobertura
         run: |
@@ -70,7 +70,7 @@ jobs:
       - name: Dependencias del sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libprotobuf-dev protobuf-compiler libcurl4-openssl-dev gcovr
+          sudo apt-get install -y ffmpeg libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev gcovr
 
       - name: Compilar con cobertura
         run: |
@@ -113,7 +113,7 @@ jobs:
       - name: Dependencias del sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev gcovr
+          sudo apt-get install -y libssl-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev gcovr
 
       - name: Compilar con cobertura
         run: |

@@ -1,4 +1,5 @@
-# Tecflix V1.0 en una sola máquina (SPEC 6.1 y 10).
+# Tecflix en una sola máquina, sin redundancia (SPEC 6.1 y 10). Se conserva para desarrollo;
+# el despliegue de la V2.0 en dos máquinas está en despliegue/ (SPEC 14 y 26).
 #   docker compose up --build
 # TOKEN_INTERNO se puede cambiar con un archivo .env junto a este archivo.
 services:
@@ -86,6 +87,10 @@ services:
       TOKEN_INTERNO: "${TOKEN_INTERNO:-cambiar-este-token}"
       ORIGEN_APP_WEB: "http://localhost:5173"
       HILOS_TRANSCODIFICACION: "1"
+      # Aquí Streaming llama a los APIs directamente, sin HAProxy. httplib ocupa un hilo del
+      # servidor por cada conexión abierta, así que las conexiones persistentes (O2) solo se
+      # usan detrás de HAProxy (despliegue/). Ver SPEC 22.2.
+      CONEXIONES_PERSISTENTES: "0"
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
     volumes:
       - videos:/datos/videos

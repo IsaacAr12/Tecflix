@@ -5,10 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <list>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
 
 #include "tecflix/telemetria.hpp"
 
@@ -46,12 +49,18 @@ static_assert(sizeof(NodoBTree) == 112, "NodoBTree debe ocupar 112 bytes");
 // posición de la raíz; los nodos se guardan desde el byte 8, por eso la posición 0 significa
 // "sin nodo".
 //
-// No es seguro entre hilos: quien lo use debe serializar los accesos (SPEC 4.3).
+// Optimización O3 (SPEC 22): con capacidadCache > 0 guarda en memoria los últimos nodos
+// usados (LRU, por posición en el archivo). Es de escritura directa (write-through): cada
+// nodo se escribe en disco y en la caché a la vez, así la caché nunca queda desactualizada
+// y el archivo es idéntico con o sin caché. Con 0 se comporta exactamente como la V1.0.
+//
+// No es seguro entre hilos: quien lo use debe serializar los accesos (SPEC 4.3). La caché
+// queda protegida por el mismo mutex del repositorio.
 class BTreeIndex {
 public:
     // Abre el archivo o, si no existe (o está vacío), lo crea con la cabecera y una raíz vacía.
     // Lanza ErrorAlmacenamiento si el archivo existe pero no es un índice válido.
-    explicit BTreeIndex(const std::string& nombreArchivo);
+    explicit BTreeIndex(const std::string& nombreArchivo, size_t capacidadCache = 0);
     ~BTreeIndex();
 
     BTreeIndex(const BTreeIndex&) = delete;
@@ -73,15 +82,27 @@ public:
 
     bool saludable() const { return archivoIndice.good(); }
 
+    // Diagnóstico de O3: nodos leídos del disco desde que se abrió y nodos en la caché.
+    uint64_t lecturasDesdeDisco() const { return lecturasDisco; }
+    size_t nodosEnCache() const { return cacheNodos.size(); }
+
 private:
     static constexpr uint64_t kTamanoCabecera = sizeof(uint64_t);
 
     std::fstream archivoIndice;
     uint64_t raiz = 0;
-    uint64_t lecturasOperacion = 0;  // nodos leídos en la operación en curso
+    uint64_t lecturasOperacion = 0;  // nodos leídos del disco en la operación en curso
+    uint64_t lecturasDisco = 0;      // total desde que se abrió (diagnóstico)
+
+    // Caché LRU (O3): la lista tiene el más reciente al frente; el mapa va de la posición
+    // del nodo en el archivo a su lugar en la lista.
+    size_t capacidadCache;
+    std::list<std::pair<uint64_t, NodoBTree>> cacheNodos;
+    std::unordered_map<uint64_t, std::list<std::pair<uint64_t, NodoBTree>>::iterator> posicionEnCache;
 
     Histograma busquedaDuracion_;
     Contador lecturasDisco_;
+    Contador cache_;
 
     // Divide el hijo lleno padre.hijos[indiceHijo]: el hijo conserva las 2 primeras claves,
     // la del medio sube a `padre` y la última pasa a un nodo nuevo al final del archivo.
@@ -95,6 +116,9 @@ private:
     void escribirNodo(const NodoBTree& nodo, uint64_t posicion);
     // Escribe el nodo al final del archivo y devuelve su posición.
     uint64_t anexarNodo(const NodoBTree& nodo);
+    // Caché: buscar devuelve false si el nodo no está; guardar agrega o actualiza.
+    bool buscarEnCache(uint64_t posicion, NodoBTree& nodo);
+    void guardarEnCache(uint64_t posicion, const NodoBTree& nodo);
     void leerCabecera();
     void escribirCabecera();
     void inicializarArchivoNuevo();

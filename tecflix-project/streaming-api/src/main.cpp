@@ -10,9 +10,17 @@
 //   MAX_BYTES_SUBIDA             4294967296 (4 GiB) por defecto
 //   FFMPEG, FFPROBE              ffmpeg y ffprobe por defecto
 //   OTEL_EXPORTER_OTLP_ENDPOINT  p. ej. http://otel-collector:4318 (sin ella no se exporta telemetría)
+//   CONEXIONES_PERSISTENTES      1 por defecto; 0 abre una conexión por llamada (O2)
+//   CACHE_AUTORIZACION_SEG       5 por defecto; 0 apaga la caché de autorización (O1)
+//   URL_API_USUARIOS y URL_API_METADATA aceptan una lista separada por comas (SPEC 15.3)
+//   NODO_ID                      A o B (SPEC 14.4); se publica en /salud
+//   HILOS_HTTP                   hilos del servidor HTTP (O5); 0 = valor por defecto de httplib
+//   COMPRIMIR_RESPUESTAS         1 por defecto; 0 apaga la compresión gzip de JSON (O7)
+#include <chrono>
 #include <csignal>
 #include <iostream>
 
+#include "cache_autorizacion.hpp"
 #include "cliente_metadata.hpp"
 #include "cliente_usuarios.hpp"
 #include "controlador_streaming.hpp"
@@ -27,7 +35,7 @@
 namespace {
 
 constexpr const char* kServicio = "streaming-api";
-constexpr const char* kVersion = "1.0";
+constexpr const char* kVersion = "2.0";
 tecflix::ServidorHttp* servidorActivo = nullptr;
 
 void alRecibirSenal(int) {
@@ -60,8 +68,14 @@ int main() {
         }
 
         GestorAlmacenamiento almacenamiento(carpetaVideos);
-        ClienteUsuariosHttp usuarios(urlUsuarios, tokenInterno);
-        ClienteMetadataHttp metadata(urlMetadata, tokenInterno);
+        ClienteHttpInterno::Opciones opcionesClientes;
+        opcionesClientes.conexionesPersistentes = leerEntornoEntero("CONEXIONES_PERSISTENTES", 1) != 0;
+        ClienteUsuariosHttp usuarios(urlUsuarios, tokenInterno, opcionesClientes);
+        ClienteMetadataHttp metadataHttp(urlMetadata, tokenInterno, opcionesClientes);
+        const int64_t vigenciaCache = leerEntornoEntero("CACHE_AUTORIZACION_SEG", 5);
+        if (vigenciaCache < 0) throw ErrorConfiguracion("CACHE_AUTORIZACION_SEG no puede ser negativo");
+        CacheAutorizacion cache{std::chrono::seconds(vigenciaCache)};
+        ClienteMetadataConCache metadata(metadataHttp, cache);
         TranscodificadorFfmpeg transcodificador(leerEntorno("FFMPEG", "ffmpeg"), leerEntorno("FFPROBE", "ffprobe"));
         const bool ffmpegDisponible = transcodificador.disponible();  // se revisa una vez al arrancar
         if (!ffmpegDisponible) std::cerr << "Aviso: no se encontró FFMPEG; las subidas terminarán en error\n";
@@ -69,9 +83,11 @@ int main() {
         PoolTranscodificacion pool(static_cast<size_t>(hilos));
         ServicioStreaming servicio(almacenamiento, usuarios, metadata, transcodificador, pool,
                                    static_cast<uint64_t>(maximoSubida));
-        ServidorHttp servidor(kServicio, kVersion, origenWeb);
+        ServidorHttp servidor(kServicio, kVersion, origenWeb, leerEntorno("NODO_ID", ""));
+        servidor.aplicarOpcionesDelEntorno();
         servidor.agregarVerificacionSalud("almacenamiento", [&almacenamiento] { return almacenamiento.disponible(); });
-        servidor.agregarVerificacionSalud("ffmpeg", [ffmpegDisponible] { return ffmpegDisponible; });
+        // SPEC 14.4: sin FFMPEG la instancia todavía reproduce videos, así que no es crítica.
+        servidor.agregarVerificacionSalud("ffmpeg", [ffmpegDisponible] { return ffmpegDisponible; }, false);
         ControladorStreaming controlador(servicio, static_cast<uint64_t>(maximoSubida));
         controlador.registrarRutas(servidor.rutas());
 

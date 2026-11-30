@@ -6,6 +6,11 @@
 //   TOKEN_INTERNO                obligatoria
 //   ORIGEN_APP_WEB               http://localhost:5173 por defecto
 //   OTEL_EXPORTER_OTLP_ENDPOINT  p. ej. http://otel-collector:4318 (sin ella no se exporta telemetría)
+//   INDICES_LISTADO_V2           1 por defecto; 0 borra los índices compuestos del listado (O4)
+//   URI_MONGO en la V2.0 lleva los tres miembros del replica set (SPEC 16)
+//   NODO_ID                      A o B (SPEC 14.4); se publica en /salud
+//   HILOS_HTTP                   hilos del servidor HTTP (O5); 0 = valor por defecto de httplib
+//   COMPRIMIR_RESPUESTAS         1 por defecto; 0 apaga la compresión gzip de JSON (O7)
 #include <csignal>
 #include <iostream>
 #include <mongocxx/instance.hpp>
@@ -20,7 +25,7 @@
 namespace {
 
 constexpr const char* kServicio = "metadata-api";
-constexpr const char* kVersion = "1.0";
+constexpr const char* kVersion = "2.0";
 tecflix::ServidorHttp* servidorActivo = nullptr;
 
 void alRecibirSenal(int) {
@@ -50,14 +55,15 @@ int main() {
         const mongocxx::instance instanciaMongo{};  // una sola vez por proceso
         RepositorioMongo repositorio(uriMongo, baseDatos);
         try {
-            repositorio.asegurarIndices();
+            repositorio.asegurarIndices(leerEntornoEntero("INDICES_LISTADO_V2", 1) != 0);
         } catch (const std::exception& e) {
             // Se puede arrancar sin MongoDB; GET /salud lo reporta como "degradado".
             std::cerr << "Aviso: no se pudieron crear los índices: " << e.what() << "\n";
         }
 
         ServicioMetadata servicio(repositorio);
-        ServidorHttp servidor(kServicio, kVersion, origenWeb);
+        ServidorHttp servidor(kServicio, kVersion, origenWeb, leerEntorno("NODO_ID", ""));
+        servidor.aplicarOpcionesDelEntorno();
         servidor.agregarVerificacionSalud("mongodb", [&servicio] { return servicio.baseDeDatosDisponible(); });
         ControladorMetadata controlador(servicio, tokenInterno);
         controlador.registrarRutas(servidor.rutas());

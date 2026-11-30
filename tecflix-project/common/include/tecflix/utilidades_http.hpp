@@ -33,6 +33,9 @@ bool parsearIdUsuario(const std::string& texto, uint32_t& id);
 bool tieneTokenInterno(const httplib::Request& req, const std::string& tokenEsperado);
 void verificarTokenInterno(const httplib::Request& req, const std::string& tokenEsperado);
 
+// Comprime `datos` en formato gzip (O7). Devuelve false si zlib falla.
+bool comprimirGzip(const std::string& datos, std::string& salida);
+
 // Ruta con los ids reemplazados (/videos/656f...a1 -> /videos/:id) para etiquetar
 // métricas y spans sin crear una serie por video.
 std::string normalizarRuta(const std::string& ruta);

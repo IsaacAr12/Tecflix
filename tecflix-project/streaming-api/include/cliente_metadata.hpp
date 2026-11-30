@@ -39,7 +39,8 @@ public:
 
 class ClienteMetadataHttp : public IClienteMetadata {
 public:
-    ClienteMetadataHttp(std::string url, std::string tokenInterno);
+    // url: una URL o una lista separada por comas (SPEC 15.3).
+    ClienteMetadataHttp(const std::string& url, std::string tokenInterno, ClienteHttpInterno::Opciones opciones = {});
 
     std::string crear(const nlohmann::json& datos) override;
     std::optional<InfoVideo> obtener(const std::string& id, uint32_t usuarioId) override;

@@ -338,3 +338,19 @@ TEST(RepositorioArchivoTest, VariosHilosCreanYLeenSinPerderDatos) {
     }
     EXPECT_EQ(nombres.size(), static_cast<size_t>(kHilos * kPorHilo));
 }
+
+// O3: el repositorio con la caché del árbol B activa se comporta igual.
+TEST(RepositorioArchivoTest, FuncionaConLaCacheDelArbolB) {
+    CarpetaTemporal carpeta;
+    {
+        RepositorioArchivo repositorio(carpeta.ruta().string(), 2);
+        for (int i = 0; i < 40; ++i) repositorio.crear(nuevoUsuario("usuario" + std::to_string(i)));
+        EXPECT_EQ(repositorio.obtenerPorId(17)->nombreUsuario, "usuario16");
+    }
+    RepositorioArchivo reabierto(carpeta.ruta().string(), 256);
+    EXPECT_EQ(reabierto.siguienteId(), 41U);
+    for (uint32_t id = 1; id <= 40; ++id) {
+        ASSERT_TRUE(reabierto.obtenerPorId(id).has_value()) << id;
+        EXPECT_EQ(reabierto.obtenerPorId(id)->nombreUsuario, "usuario" + std::to_string(id - 1));
+    }
+}

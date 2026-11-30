@@ -6,6 +6,10 @@
 //   DIR_DATOS_USUARIOS           carpeta de usuarios.dat e indice.idx (datos por defecto)
 //   CUOTA_POR_DEFECTO_BYTES      1073741824 (1 GB) por defecto
 //   OTEL_EXPORTER_OTLP_ENDPOINT  p. ej. http://otel-collector:4318 (sin ella no se exporta telemetría)
+//   CACHE_BTREE_NODOS            256 por defecto; 0 apaga la caché de nodos del árbol B (O3)
+//   NODO_ID                      A o B (SPEC 14.4); se publica en /salud
+//   HILOS_HTTP                   hilos del servidor HTTP (O5); 0 = valor por defecto de httplib
+//   COMPRIMIR_RESPUESTAS         1 por defecto; 0 apaga la compresión gzip de JSON (O7)
 #include <csignal>
 #include <iostream>
 
@@ -20,7 +24,7 @@
 namespace {
 
 constexpr const char* kServicio = "user-api";
-constexpr const char* kVersion = "1.0";
+constexpr const char* kVersion = "2.0";
 constexpr int64_t kCuotaPorDefecto = 1073741824;  // 1 GB
 tecflix::ServidorHttp* servidorActivo = nullptr;
 
@@ -50,10 +54,13 @@ int main() {
             Telemetria::inicializar(kServicio, kVersion, collector);
         }
 
-        RepositorioArchivo repositorio(directorioDatos);
+        const int64_t nodosEnCache = leerEntornoEntero("CACHE_BTREE_NODOS", 256);
+        if (nodosEnCache < 0) throw ErrorConfiguracion("CACHE_BTREE_NODOS no puede ser negativo");
+        RepositorioArchivo repositorio(directorioDatos, static_cast<size_t>(nodosEnCache));
         HasherPbkdf2 hasher;
         ServicioUsuarios servicio(repositorio, hasher, static_cast<uint64_t>(cuota));
-        ServidorHttp servidor(kServicio, kVersion, origenWeb);
+        ServidorHttp servidor(kServicio, kVersion, origenWeb, leerEntorno("NODO_ID", ""));
+        servidor.aplicarOpcionesDelEntorno();
         servidor.agregarVerificacionSalud("almacenamiento", [&servicio] { return servicio.almacenamientoDisponible(); });
         ControladorUsuarios controlador(servicio, tokenInterno);
         controlador.registrarRutas(servidor.rutas());

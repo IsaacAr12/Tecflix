@@ -2,7 +2,7 @@
 #   docker build -f streaming-api/Dockerfile -t tecflix/streaming-api .
 FROM ubuntu:24.04 AS compilacion
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        g++ cmake make git ca-certificates libprotobuf-dev protobuf-compiler libcurl4-openssl-dev \
+        g++ cmake make git ca-certificates libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY common common

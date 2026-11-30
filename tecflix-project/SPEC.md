@@ -684,14 +684,17 @@ Todos los puertos de esta tabla deben estar abiertos en el firewall de cada máq
 ### 14.4 Variables de Entorno Nuevas (amplía la sección 6.2)
 | Variable | Usada por | Descripción |
 |---|---|---|
-| `NODO_ID` | los tres APIs | `A` o `B`. Se publica en `/salud`, en los logs y como atributo `service.instance.id` de la telemetría |
-| `IP_NODO_A`, `IP_NODO_B` | HAProxy | IP de cada máquina de APIs |
+| `NODO_ID` | los tres APIs | `A` o `B`. Se publica en `/salud` y en los logs. La telemetría lo recibe como `service.instance.id` por la variable estándar `OTEL_RESOURCE_ATTRIBUTES=service.instance.id=<NODO_ID>` (la arma `nodo.compose.yml`; el SDK de OpenTelemetry la lee solo) |
+| `IP_NODO_A`, `IP_NODO_B`, `IP_NODO_C`, `IP_PAR` | `nodo.compose.yml` | IP de cada máquina y de la otra máquina de APIs. Con ellas se arman `URI_MONGO`, las listas `URL_API_*` y las variables de HAProxy |
+| `USUARIOS_A/B`, `METADATA_A/B`, `STREAMING_A/B` | HAProxy | `host:puerto` de cada instancia (`<ip>:908x` en máquinas reales; nombres de contenedor en `dos-nodos-local`) |
+| `MAXCONN_API` | HAProxy | Peticiones simultáneas por instancia; igual a `HILOS_HTTP` (15.1, O5) |
+| `MODO_ACTIVO_PASIVO` | HAProxy | Temporal, ver 15.4. `1` = Usuarios y Streaming solo en A, B de respaldo |
 | `URL_PAR_USUARIOS` | Usuarios | URL **directa** de la otra instancia de Usuarios (`http://<ip-par>:9081`), sin pasar por HAProxy. Solo para replicación |
 | `URL_PAR_STREAMING` | Streaming | URL directa de la otra instancia de Streaming (`http://<ip-par>:9083`). Solo para copiar paquetes DASH |
 | `URI_MONGO` | Metadata y Usuarios | Ahora incluye los tres miembros: `mongodb://<ip-a>:27017,<ip-b>:27017,<ip-c>:27017/?replicaSet=rs-tecflix&w=majority&readConcernLevel=majority&retryWrites=true` |
 | `LIDERAZGO_LEASE_SEG`, `LIDERAZGO_RENOVAR_SEG` | Usuarios | Duración del *lease* (10) y cada cuánto se renueva (2). Sección 17.2 |
 | `HILOS_HTTP` | los tres APIs | Hilos del servidor HTTP (sección 22, O5) |
-| `CACHE_AUTORIZACION_SEG`, `CONEXIONES_PERSISTENTES`, `CACHE_BTREE_NODOS`, `INDICES_LISTADO_V2`, `COMPRIMIR_RESPUESTAS` | según la optimización | Interruptores de la sección 22. `0` la apaga |
+| `CACHE_AUTORIZACION_SEG`, `CONEXIONES_PERSISTENTES`, `CACHE_BTREE_NODOS`, `INDICES_LISTADO_V2`, `AFINIDAD_VIDEO`, `COMPRIMIR_RESPUESTAS` | según la optimización | Interruptores de la sección 22. `0` la apaga. Sin la variable, la optimización está activa |
 
 **Cambio a 6.2:** `URL_API_USUARIOS`, `URL_API_METADATA` y `URL_API_STREAMING` aceptan una **lista separada por comas**. Un solo valor sigue funcionando (compatibilidad con la V1.0). Ver la sección 15.3.
 
@@ -706,11 +709,15 @@ Todos los puertos de esta tabla deben estar abiertos en el firewall de cada máq
 ## 15. Balanceo de Carga y Failover
 
 ### 15.1 HAProxy (uno por máquina)
-- Imagen `haproxy:3.0` (LTS). La configuración vive en `despliegue/haproxy/haproxy.cfg` y lee `IP_NODO_A` e `IP_NODO_B` del entorno (`"${IP_NODO_A}"`), así que A y B usan el mismo archivo.
+- Imagen `haproxy:3.0` (LTS). La configuración vive en `despliegue/haproxy/haproxy.cfg` y lee las direcciones de las instancias del entorno (`"${USUARIOS_A}"`, etc., 14.4), así que A, B y `dos-nodos-local` usan el mismo archivo. Las opciones que cambian el comportamiento (`AFINIDAD_VIDEO`, `MODO_ACTIVO_PASIVO`) se resuelven con bloques condicionales `.if streq("${VAR}",1)`.
+- **`option http-server-close` hacia los APIs:** cpp-httplib dedica un hilo a cada conexión mientras está abierta. Si HAProxy dejara conexiones ociosas abiertas hacia una instancia, ocuparía sus hilos sin usarlos y las peticiones nuevas esperarían. Por eso el *keep-alive* se usa entre los clientes y HAProxy, y hacia los APIs la conexión se cierra después de cada respuesta (en la LAN abrirla cuesta menos de 1 ms).
+- **Errores propios en el formato del SPEC:** las respuestas que genera HAProxy (`503` por contrapresión o sin instancias, `504`) usan `errorfile` con el cuerpo `{"error": {"codigo": "SERVICIO_NO_DISPONIBLE", ...}}` de 6.4 y llevan `Access-Control-Allow-Origin` (con `http-after-response`), para que el navegador las vea como un `503` y no como un error de red.
 - Cada HAProxy balancea entre **las dos** instancias (la local y la del par). Si un HAProxy cae, el navegador usa el otro (15.3); si una instancia cae, los dos HAProxy la sacan del balanceo.
 - **Health checks:** `option httpchk GET /salud` cada 1 s; una instancia sale tras 2 fallos y vuelve tras 2 éxitos. Así una caída se detecta en unos 2 a 3 segundos.
 - **Contrapresión (*backpressure*):** cada servidor tiene `maxconn` y el *frontend* tiene `timeout queue 5s`. Si la cola se llena, HAProxy responde `503` de inmediato en vez de dejar que los APIs se saturen. Este es el punto de "rechazo de peticiones" que mide la sección 23. Los valores iniciales (`maxconn` = `HILOS_HTTP` de la instancia) se ajustan con la prueba de carga.
 - **Tiempos de espera:** `timeout connect 2s`, `timeout client/server 30s` en general y `10m` en el backend de subidas de Streaming.
+- **Reintentos de conexión:** `retries 2` y `option redispatch 1`: si no pudo conectarse con una instancia, HAProxy repite en la otra. Es seguro para cualquier método, porque la petición no llegó.
+- **DNS:** `resolvers docker` con `init-addr last,libc,none`, para que HAProxy arranque aunque las instancias todavía no existan (en `dos-nodos-local` son nombres de contenedor).
 - **Métricas:** `http-request use-service prometheus-exporter` en el puerto 8404 (sección 20).
 
 ### 15.2 Reglas por API
@@ -754,17 +761,23 @@ Los clientes conocen **los dos** HAProxy y cambian de uno a otro si el que usan 
 - Recibe la lista de URL de `URL_API_*`. En cada máquina, el primer elemento es el HAProxy **local** (`http://haproxy:808x`) y el segundo el del par.
 - Si la conexión falla (no hubo respuesta), reintenta **la misma petición** con la siguiente URL. Una respuesta HTTP, aunque sea un error, no provoca cambio de URL.
 - Recuerda la última URL que funcionó y vuelve a probar la primera cada 30 s.
-- Solo reintenta automáticamente `GET`, `PUT`, `DELETE` y las peticiones que llevan `X-Id-Operacion` (sección 17.6). Un `POST` sin ese encabezado no se reintenta.
+- Reintenta automáticamente `GET`, `PUT`, `DELETE` y las peticiones que llevan `X-Id-Operacion` (sección 17.6). Un `POST` sin ese encabezado o un `PATCH` solo se reintentan si **la conexión ni siquiera se abrió** (`httplib::Error::Connection` o `ConnectionTimeout`): en ese caso el servidor no recibió nada y repetir no puede duplicar la operación. Si la conexión se abrió y luego falló (por ejemplo, *timeout* de lectura), no se reintentan.
+- Si la URL que se volvió a probar a los 30 s sigue caída, el plazo de 30 s empieza de nuevo.
+- Métricas: `cliente_http_failover_total` (peticiones repetidas con otra URL) y `cliente_http_duracion_ms` (duración vista por el cliente, con la etiqueta `persistente`). Cada llamada crea un span de cliente (`SpanKind::kClient`) y el `traceparent` que se envía es el de ese span.
 - ¿Por qué el HAProxy local va primero? Si la máquina entera cae, también cae el API que hace la llamada, así que el HAProxy local solo falla solo (por ejemplo, si se detiene su contenedor). En ese caso entra el del par.
 
 **Aplicación web (cambia la sección 12.2):**
 - `config.js` trae listas: `URL_API_USUARIOS: "http://<ip-a>:8081,http://<ip-b>:8081"` (igual para los otros dos). `leerConfiguracion()` valida **cada** URL de la lista.
-- `pedir()` (`api/http.ts`) usa la URL activa; si `fetch` lanza un error de red, reintenta con la siguiente y la marca como activa. Se hace para `GET`, `PUT`, `DELETE` y `POST /usuarios/login`.
+- `pedir(api, ruta)` (`api/http.ts`) usa la URL activa (`api/failover.ts`, una por API); si `fetch` lanza un error de red, reintenta con la siguiente y la marca como activa. Se hace para `GET`, `PUT`, `DELETE` y `POST /usuarios/login`.
+- Cada intento tiene un límite de 10 s (`LIMITE_INTENTO_MS`): una máquina apagada no rechaza la conexión, la deja esperando. La cancelación del usuario (`AbortSignal`) se propaga y no se reintenta.
 - `POST /usuarios` (registro) también se reintenta; si el reintento responde `409`, la web intenta `login` con las mismas credenciales y, si funciona, continúa como registrada (el primer intento sí llegó).
 - La subida (`XMLHttpRequest`) no se reintenta sola: si se corta, se muestra el error y el usuario la vuelve a enviar.
-- **Shaka Player:** el filtro de peticiones (sección 6.7) además reemplaza `request.uris` por la lista de URL equivalentes en los dos HAProxy. Shaka prueba las URI en orden en cada reintento, así que la reproducción sigue si un HAProxy cae a mitad del video.
+- **Shaka Player:** el filtro de peticiones (sección 6.7) además reemplaza `request.uris` por la lista de URL equivalentes en los dos HAProxy, con el activo primero. Shaka prueba las URI en orden en cada reintento, así que la reproducción sigue si un HAProxy cae a mitad del video. Un filtro de respuestas marca como activo el HAProxy que respondió, para que los segmentos siguientes no esperen primero al caído. `retryParameters` (manifiesto y segmentos): 4 intentos, `connectionTimeout` de 3 s.
 
 **Por qué no una IP virtual (keepalived/VRRP):** necesita que las máquinas compartan la red de capa 2 y red de host en Docker, lo que no funciona en Docker Desktop (Windows/Mac). El failover en el cliente funciona en cualquier sistema operativo y es fácil de demostrar. Se documenta como alternativa en el paper.
+
+### 15.4 Modo Activo/Pasivo (temporal, durante la integración)
+Mientras no estén integradas la replicación de Usuarios (17) y la de paquetes de Streaming (19), cada nodo tendría datos distintos para esos dos APIs (un usuario registrado en A no existiría en B). Para que el sistema siga siendo correcto durante esa etapa, `MODO_ACTIVO_PASIVO=1` hace que HAProxy envíe todo el tráfico de Usuarios y de Streaming a la instancia de A, con la de B marcada `backup`. Metadata, MongoDB, HAProxy y el failover en los clientes ya funcionan en activo/activo. Cuando las secciones 17 y 19 estén integradas, se pone `MODO_ACTIVO_PASIVO=0` y se usa la configuración de 15.2.
 
 ## 16. MongoDB: Replica Set
 
@@ -773,7 +786,7 @@ Los clientes conocen **los dos** HAProxy y cambian de uno a otro si el que usan 
 - **Prioridad 0 en C:** C vota y replica, pero nunca es primario, porque está lejos de los APIs (en la red) y puede estar cargada con la web o con k6.
 - **Garantías:** todos los APIs usan `w: "majority"`, `readConcern: "majority"` y `retryWrites=true` (en `URI_MONGO`). Así una escritura confirmada no se pierde en una elección y una lectura no ve datos que luego se deshacen.
 - **Elección:** si cae el primario, los otros dos eligen uno nuevo en unos 10 a 12 segundos (valor por defecto de `electionTimeoutMillis`). Durante ese tiempo, Metadata responde `502` en las escrituras y el driver reintenta las que puede. Este tiempo se mide en la prueba de failover (sección 23.6).
-- **Inicialización:** `despliegue/mongo/iniciar-replica.js` se ejecuta una sola vez (`rs.initiate` con las tres IP). Es idempotente: si el replica set ya existe, no hace nada.
+- **Inicialización:** `despliegue/mongo/iniciar-replica.js` se ejecuta una sola vez (`rs.initiate` con las tres IP, desde A: servicio `iniciar-replica` con el perfil `iniciar`). Es idempotente: si el replica set ya existe, no hace nada. Como `rs.initiate` exige que respondan los tres miembros, reintenta durante 2 minutos y al final espera a que haya primario.
 - **Índices:** `RepositorioMongo` los crea al arrancar (como en la V1.0). Crear un índice que ya existe no hace nada, así que las dos instancias de Metadata lo pueden hacer al mismo tiempo.
 
 ## 17. API de Usuarios: Primario y Réplica
@@ -1000,13 +1013,13 @@ Resumen para la defensa: qué pasa si se cae cada pieza, con el resto funcionand
 ### 22.2 Lista
 | # | Optimización | Síntoma esperado en el dashboard V1.0 | Cambio | Interruptor | Cómo se compara |
 |---|---|---|---|---|---|
-| O1 | **Caché de autorización en Streaming** (ya prevista en 6.7) | Cada segmento genera un `GET /videos/{id}` a Metadata; en Aspire, el span de Metadata domina la latencia de cada segmento | `CacheAutorizacion`: LRU de `(id_video, id_usuario) → InfoVideo`, máximo 10 000 entradas, vigencia `CACHE_AUTORIZACION_SEG` (5 s). Solo se guardan respuestas `listo` y `404`. `eliminar` borra la entrada local. Ventana aceptada: un cambio de visibilidad o un borrado hecho en el otro nodo tarda hasta 5 s en verse (tras un borrado los archivos ya no existen, así que responde `404` igual) | `CACHE_AUTORIZACION_SEG=0` | Latencia p95 de segmentos, peticiones por segundo a Metadata, `cache_autorizacion_total` |
-| O2 | **Conexiones persistentes entre APIs** | `ClienteHttpInterno` crea un `httplib::Client` (una conexión TCP nueva) por llamada | Un `httplib::Client` con *keep-alive* por hilo y por URL (`thread_local`), reutilizado entre llamadas | `CONEXIONES_PERSISTENTES=0` | Duración de los spans de cliente en Aspire; latencia de subida y de segmentos |
-| O3 | **Caché de nodos del árbol B** | `btree_lecturas_disco_total / búsquedas` ≈ altura del árbol en cada búsqueda | LRU de `CACHE_BTREE_NODOS` nodos (por defecto 256) en `BTreeIndex`, indexado por offset; escritura directa (*write-through*), así nunca queda desactualizado. Ya está protegido por el mutex del repositorio | `CACHE_BTREE_NODOS=0` | `btree_lecturas_disco_total`, `btree_busqueda_duracion_ms`, latencia de `GET /usuarios/{id}` |
-| O4 | **Índices compuestos para el listado** | `mongo_consulta_duracion_ms` del listado crece con el número de videos; `explain()` muestra `SORT` en memoria y `totalDocsExamined` ≫ `nReturned` | Índices que cubren cada rama del `$or` **y** el orden: `{visibilidad, estado, fecha_carga, _id}` y `{autor_id, fecha_carga, _id}`, y los equivalentes para `titulo` y `autor_nombre` con la collation `es` | `INDICES_LISTADO_V2=0` | `explain("executionStats")` antes y después (se guarda en `docs/rendimiento/`), `mongo_consulta_duracion_ms` con 10 000 videos sembrados |
+| O1 | **Caché de autorización en Streaming** (ya prevista en 6.7) | Cada segmento genera un `GET /videos/{id}` a Metadata; en Aspire, el span de Metadata domina la latencia de cada segmento | `CacheAutorizacion`: LRU de `(id_video, id_usuario) → InfoVideo`, máximo 10 000 entradas, vigencia `CACHE_AUTORIZACION_SEG` (5 s). Solo se guardan respuestas `listo` y `404`. Se aplica con el decorador `ClienteMetadataConCache : IClienteMetadata` (`ServicioStreaming` no cambia); `eliminar` y `actualizarProcesamiento` borran las entradas del video. Ventana aceptada: un cambio de visibilidad o un borrado hecho en el otro nodo tarda hasta 5 s en verse (tras un borrado los archivos ya no existen, así que responde `404` igual) | `CACHE_AUTORIZACION_SEG=0` | Latencia p95 de segmentos, peticiones por segundo a Metadata, `cache_autorizacion_total` |
+| O2 | **Conexiones persistentes entre APIs** | `ClienteHttpInterno` crea un `httplib::Client` (una conexión TCP nueva) por llamada | Un `httplib::Client` con *keep-alive* por hilo y por URL (`thread_local`), reutilizado entre llamadas. Si una llamada falla, esa conexión se descarta. Se usa **solo detrás de HAProxy** (que cierra hacia los APIs, 15.1): sin HAProxy, cada conexión ociosa ocuparía un hilo del API de destino; por eso `docker-compose.yml` (desarrollo, sin HAProxy) la apaga | `CONEXIONES_PERSISTENTES=0` | `cliente_http_duracion_ms` por `persistente`, spans de cliente en Aspire; latencia de subida y de segmentos |
+| O3 | **Caché de nodos del árbol B** | `btree_lecturas_disco_total / búsquedas` ≈ altura del árbol en cada búsqueda | LRU de `CACHE_BTREE_NODOS` nodos (por defecto 256) en `BTreeIndex`, indexado por offset; escritura directa (*write-through*), así nunca queda desactualizado y el archivo es idéntico byte a byte con o sin caché. `btree_lecturas_disco_total` sigue contando solo lecturas reales del disco. Ya está protegido por el mutex del repositorio. Al reemplazar los archivos (instantánea, 17.4) se crea un `BTreeIndex` nuevo, con la caché vacía | `CACHE_BTREE_NODOS=0` | `btree_lecturas_disco_total`, `btree_cache_total`, `btree_busqueda_duracion_ms`, latencia de `GET /usuarios/{id}` |
+| O4 | **Índices compuestos para el listado** | `mongo_consulta_duracion_ms` del listado crece con el número de videos; `explain()` muestra `SORT` en memoria y `totalDocsExamined` ≫ `nReturned`. Causa probable: la consulta usa la collation `es` y MongoDB no puede usar para comparar textos un índice con otra collation, así que el `{visibilidad, estado}` de la V1.0 (collation simple) no le sirve a la rama pública del `$or` | Seis índices con nombre (`listado_<publico\|autor>_<campo>`), **todos con la collation `es`**: `{visibilidad, estado, <campo>, _id}` y `{autor_id, <campo>, _id}` para `fecha_carga`, `titulo` y `autor_nombre`. Cada rama del `$or` se recorre ya ordenada y MongoDB las mezcla (`SORT_MERGE`). Con el interruptor en `0`, `asegurarIndices()` los **borra**, para medir la V1.0 con los mismos datos | `INDICES_LISTADO_V2=0` | `docs/rendimiento/explain-listado.js` (`explain("executionStats")`: etapas, `totalDocsExamined`, `nReturned`) antes y después, `mongo_consulta_duracion_ms` con 10 000 videos sembrados |
 | O5 | **Hilos HTTP y contrapresión** | Con carga, `http_duracion_ms` sube mucho más que el tiempo real de trabajo (las peticiones esperan un hilo libre de `httplib`) | `HILOS_HTTP` configurable (`new_task_queue`) y `maxconn` de HAProxy alineado, para que el exceso espere en HAProxy y no en el API | `HILOS_HTTP` = valor por defecto de `httplib` | Curva latencia vs. usuarios concurrentes; punto de rechazo |
-| O6 | **Afinidad por video en HAProxy** | Con dos nodos, la tasa de aciertos de O1 baja a la mitad, porque los segmentos de un mismo video alternan entre nodos | Backend `streaming_reproduccion` con `balance uri depth 2` y `hash-type consistent`: todos los segmentos de un video van al mismo nodo (si cae, se reparten en el otro) | Archivo `haproxy.cfg` alternativo | `cache_autorizacion_total`, latencia p95 de segmentos con dos nodos |
-| O7 | **Compresión del listado** (opcional) | Respuestas grandes de `GET /videos` con `limite=50` | `gzip` en respuestas JSON de más de 1 KB si el cliente envía `Accept-Encoding` (`CPPHTTPLIB_ZLIB_SUPPORT`) | `COMPRIMIR_RESPUESTAS=0` | Bytes transferidos y latencia del listado |
+| O6 | **Afinidad por video en HAProxy** | Con dos nodos, la tasa de aciertos de O1 baja a la mitad, porque los segmentos de un mismo video alternan entre nodos | Backend `streaming_reproduccion` con `balance uri depth 2` y `hash-type consistent`: todos los segmentos de un video van al mismo nodo (si cae, se reparten en el otro) | `AFINIDAD_VIDEO=0` (bloque `.if` del mismo `haproxy.cfg`) | `cache_autorizacion_total`, latencia p95 de segmentos con dos nodos |
+| O7 | **Compresión del listado** (opcional) | Respuestas grandes de `GET /videos` con `limite=50` | `gzip` (zlib) en respuestas `application/json` de 1 KB o más si el cliente envía `Accept-Encoding: gzip`, en el *post-routing* de `ServidorHttp`. No se usa `CPPHTTPLIB_ZLIB_SUPPORT`: httplib compara el `Content-Type` completo y no reconoce `application/json; charset=utf-8`, y además no se podría apagar en tiempo de ejecución | `COMPRIMIR_RESPUESTAS=0` | Bytes transferidos y latencia del listado |
 
 **No se optimiza:** las 100 000 iteraciones de PBKDF2 del inicio de sesión (sección 11.6). Es lento a propósito, por seguridad. La prueba de carga lo mide y lo reporta como límite conocido (el inicio de sesión es la operación más cara por CPU), pero no se reduce.
 
@@ -1121,8 +1134,10 @@ tecflix-project/
 │   ├── web.compose.yml                (C: web-app + mongo-c)
 │   ├── dos-nodos-local.compose.yml    (CI y desarrollo)
 │   ├── nodo-a.env.ejemplo, nodo-b.env.ejemplo, web.env.ejemplo
-│   ├── haproxy/haproxy.cfg, haproxy/haproxy-afinidad.cfg (O6)
+│   ├── haproxy/haproxy.cfg            (O6 y 15.4 con bloques .if), haproxy/errores/503.http, 504.http
 │   ├── mongo/iniciar-replica.js
+│   ├── otel/otel-collector.yaml       (envía a los dos Aspire, 20)
+│   ├── prometheus/prometheus.plantilla.yml, prometheus/prometheus-local.yml
 │   └── README.md                      (paso a paso para montar las tres máquinas)
 ├── common/          (+ failover en ClienteHttpInterno, conexiones persistentes, HILOS_HTTP)
 ├── user-api/        (+ liderazgo, replicación, instantáneas, tabla de operaciones, caché del árbol B)
@@ -1133,7 +1148,7 @@ tecflix-project/
 ├── pruebas-carga/         (k6: sembrar, escenarios, README)
 └── docs/
     ├── redundancia.md     (secciones 14 a 21 explicadas con ejemplos y cómo demostrar cada falla)
-    ├── rendimiento/       (datos de las secciones 22 y 23)
+    ├── rendimiento/       (datos de las secciones 22 y 23; explain-listado.js para O4)
     └── dashboard.md       (+ consultas de la sección 20)
 ```
 

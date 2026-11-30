@@ -13,9 +13,11 @@ NodoBTree BTreeIndex::nodoVacio() {
     return nodo;
 }
 
-BTreeIndex::BTreeIndex(const std::string& nombreArchivo)
-    : busquedaDuracion_("btree_busqueda_duracion_ms", "Duración de las búsquedas en el árbol B", "ms"),
-      lecturasDisco_("btree_lecturas_disco_total", "Nodos del árbol B leídos del disco") {
+BTreeIndex::BTreeIndex(const std::string& nombreArchivo, size_t capacidadCache)
+    : capacidadCache(capacidadCache),
+      busquedaDuracion_("btree_busqueda_duracion_ms", "Duración de las búsquedas en el árbol B", "ms"),
+      lecturasDisco_("btree_lecturas_disco_total", "Nodos del árbol B leídos del disco"),
+      cache_("btree_cache_total", "Lecturas de nodos del árbol B según la caché (O3)") {
     constexpr auto modo = std::ios::in | std::ios::out | std::ios::binary;
     archivoIndice.open(nombreArchivo, modo);
     if (!archivoIndice.is_open()) {
@@ -82,8 +84,38 @@ void BTreeIndex::verificarFlujo(const char* accion) {
     }
 }
 
+bool BTreeIndex::buscarEnCache(uint64_t posicion, NodoBTree& nodo) {
+    if (capacidadCache == 0) return false;
+    const auto it = posicionEnCache.find(posicion);
+    if (it == posicionEnCache.end()) {
+        cache_.sumar(1, {{"resultado", "fallo"}});
+        return false;
+    }
+    cacheNodos.splice(cacheNodos.begin(), cacheNodos, it->second);  // pasa a ser el más reciente
+    nodo = it->second->second;
+    cache_.sumar(1, {{"resultado", "acierto"}});
+    return true;
+}
+
+void BTreeIndex::guardarEnCache(uint64_t posicion, const NodoBTree& nodo) {
+    if (capacidadCache == 0) return;
+    const auto it = posicionEnCache.find(posicion);
+    if (it != posicionEnCache.end()) {
+        it->second->second = nodo;
+        cacheNodos.splice(cacheNodos.begin(), cacheNodos, it->second);
+        return;
+    }
+    if (cacheNodos.size() >= capacidadCache) {
+        posicionEnCache.erase(cacheNodos.back().first);  // expulsa el usado hace más tiempo
+        cacheNodos.pop_back();
+    }
+    cacheNodos.emplace_front(posicion, nodo);
+    posicionEnCache.emplace(posicion, cacheNodos.begin());
+}
+
 NodoBTree BTreeIndex::leerNodo(uint64_t posicion) {
     NodoBTree nodo;
+    if (buscarEnCache(posicion, nodo)) return nodo;
     archivoIndice.seekg(static_cast<std::streamoff>(posicion));
     archivoIndice.read(reinterpret_cast<char*>(&nodo), sizeof(nodo));
     verificarFlujo("leer un nodo");
@@ -91,6 +123,8 @@ NodoBTree BTreeIndex::leerNodo(uint64_t posicion) {
         throw ErrorAlmacenamiento("Nodo corrupto: tiene más claves que la capacidad del árbol");
     }
     ++lecturasOperacion;
+    ++lecturasDisco;
+    guardarEnCache(posicion, nodo);
     return nodo;
 }
 
@@ -99,6 +133,7 @@ void BTreeIndex::escribirNodo(const NodoBTree& nodo, uint64_t posicion) {
     archivoIndice.seekp(static_cast<std::streamoff>(posicion));
     archivoIndice.write(reinterpret_cast<const char*>(&nodo), sizeof(nodo));
     verificarFlujo("escribir un nodo");
+    guardarEnCache(posicion, nodo);  // solo si la escritura en disco funcionó
 }
 
 uint64_t BTreeIndex::anexarNodo(const NodoBTree& nodo) {
@@ -109,6 +144,7 @@ uint64_t BTreeIndex::anexarNodo(const NodoBTree& nodo) {
     verificarFlujo("calcular la posición de un nodo nuevo");
     archivoIndice.write(reinterpret_cast<const char*>(&nodo), sizeof(nodo));
     verificarFlujo("agregar un nodo");
+    guardarEnCache(static_cast<uint64_t>(posicion), nodo);
     return static_cast<uint64_t>(posicion);
 }
 

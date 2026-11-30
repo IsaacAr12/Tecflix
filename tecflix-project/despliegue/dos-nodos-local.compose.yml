@@ -1,0 +1,190 @@
+# Tecflix V2.0 simulado en UNA sola máquina (SPEC 25.1): dos HAProxy, dos instancias de cada
+# API y un replica set de tres miembros. Solo para el CI (Playwright) y para desarrollo; la
+# revisión usa máquinas reales (nodo.compose.yml y web.compose.yml).
+#   docker compose -f dos-nodos-local.compose.yml up -d --build
+# Web: http://localhost:5173 · HAProxy A: 8081-8083 · HAProxy B: 18081-18083 · Aspire: 18888
+# Para simular la caída de una "máquina": docker compose -f ... stop haproxy-a user-api-a ...
+name: tecflix-local
+
+x-api: &api
+  restart: unless-stopped
+  depends_on:
+    iniciar-replica:
+      condition: service_completed_successfully
+
+x-entorno-comun: &entorno-comun
+  TOKEN_INTERNO: "${TOKEN_INTERNO:-token-solo-para-desarrollo}"
+  ORIGEN_APP_WEB: http://localhost:5173
+  URI_MONGO: "mongodb://mongo-a:27017,mongo-b:27017,mongo-c:27017/?replicaSet=rs-tecflix&w=majority&readConcernLevel=majority&retryWrites=true&serverSelectionTimeoutMS=5000"
+  BD_MONGO: tecflix
+  HILOS_HTTP: "16"
+  COMPRIMIR_RESPUESTAS: "1"
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+
+x-haproxy: &haproxy
+  restart: unless-stopped
+  image: haproxy:3.0
+  environment:
+    USUARIOS_A: user-api-a:9081
+    USUARIOS_B: user-api-b:9081
+    METADATA_A: metadata-api-a:9082
+    METADATA_B: metadata-api-b:9082
+    STREAMING_A: streaming-api-a:9083
+    STREAMING_B: streaming-api-b:9083
+    MAXCONN_API: "16"
+    ORIGEN_APP_WEB: http://localhost:5173
+    AFINIDAD_VIDEO: "${AFINIDAD_VIDEO:-1}"
+    MODO_ACTIVO_PASIVO: "${MODO_ACTIVO_PASIVO:-1}"
+  volumes:
+    - ./haproxy:/usr/local/etc/haproxy:ro
+
+x-mongo: &mongo
+  image: mongo:7
+  command: ["--replSet", "rs-tecflix", "--bind_ip_all"]
+  healthcheck:
+    test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+    interval: 3s
+    retries: 20
+
+services:
+  # --- "Máquina" A ------------------------------------------------------------------------
+  haproxy-a:
+    <<: *haproxy
+    ports: ["8081:8081", "8082:8082", "8083:8083", "8404:8404"]
+
+  user-api-a:
+    <<: *api
+    build: { context: .., dockerfile: user-api/Dockerfile }
+    environment:
+      <<: *entorno-comun
+      PUERTO: "9081"
+      NODO_ID: A
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=A
+      DIR_DATOS_USUARIOS: /datos/usuarios
+      CUOTA_POR_DEFECTO_BYTES: "20971520"   # 20 MB para probar la cuota (25.1)
+      URL_PAR_USUARIOS: http://user-api-b:9081
+    volumes: ["usuarios_a:/datos/usuarios"]
+
+  metadata-api-a:
+    <<: *api
+    build: { context: .., dockerfile: metadata-api/Dockerfile }
+    environment:
+      <<: *entorno-comun
+      PUERTO: "9082"
+      NODO_ID: A
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=A
+
+  streaming-api-a:
+    <<: *api
+    build: { context: .., dockerfile: streaming-api/Dockerfile }
+    environment:
+      <<: *entorno-comun
+      PUERTO: "9083"
+      NODO_ID: A
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=A
+      URL_API_USUARIOS: http://haproxy-a:8081,http://haproxy-b:8081
+      URL_API_METADATA: http://haproxy-a:8082,http://haproxy-b:8082
+      URL_PAR_STREAMING: http://streaming-api-b:9083
+    volumes: ["videos_a:/datos/videos"]
+
+  # --- "Máquina" B ------------------------------------------------------------------------
+  haproxy-b:
+    <<: *haproxy
+    ports: ["18081:8081", "18082:8082", "18083:8083", "18404:8404"]
+
+  user-api-b:
+    <<: *api
+    build: { context: .., dockerfile: user-api/Dockerfile }
+    environment:
+      <<: *entorno-comun
+      PUERTO: "9081"
+      NODO_ID: B
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=B
+      DIR_DATOS_USUARIOS: /datos/usuarios
+      CUOTA_POR_DEFECTO_BYTES: "20971520"
+      URL_PAR_USUARIOS: http://user-api-a:9081
+    volumes: ["usuarios_b:/datos/usuarios"]
+
+  metadata-api-b:
+    <<: *api
+    build: { context: .., dockerfile: metadata-api/Dockerfile }
+    environment:
+      <<: *entorno-comun
+      PUERTO: "9082"
+      NODO_ID: B
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=B
+
+  streaming-api-b:
+    <<: *api
+    build: { context: .., dockerfile: streaming-api/Dockerfile }
+    environment:
+      <<: *entorno-comun
+      PUERTO: "9083"
+      NODO_ID: B
+      OTEL_RESOURCE_ATTRIBUTES: service.instance.id=B
+      URL_API_USUARIOS: http://haproxy-b:8081,http://haproxy-a:8081
+      URL_API_METADATA: http://haproxy-b:8082,http://haproxy-a:8082
+      URL_PAR_STREAMING: http://streaming-api-a:9083
+    volumes: ["videos_b:/datos/videos"]
+
+  # --- Replica set (16) -------------------------------------------------------------------
+  mongo-a:
+    <<: *mongo
+    volumes: ["mongo_a:/data/db"]
+  mongo-b:
+    <<: *mongo
+    volumes: ["mongo_b:/data/db"]
+  mongo-c:
+    <<: *mongo
+    volumes: ["mongo_c:/data/db"]
+
+  iniciar-replica:
+    image: mongo:7
+    environment:
+      IP_NODO_A: mongo-a
+      IP_NODO_B: mongo-b
+      IP_NODO_C: mongo-c
+    volumes: ["./mongo:/iniciar:ro"]
+    entrypoint: ["mongosh", "--quiet", "--host", "mongo-a", "--file", "/iniciar/iniciar-replica.js"]
+    depends_on:
+      mongo-a: { condition: service_healthy }
+      mongo-b: { condition: service_healthy }
+      mongo-c: { condition: service_healthy }
+
+  # --- "Máquina" C: la web ----------------------------------------------------------------
+  web-app:
+    restart: unless-stopped
+    build: { context: ../web-app }
+    environment:
+      URL_API_USUARIOS: http://localhost:8081,http://localhost:18081
+      URL_API_METADATA: http://localhost:8082,http://localhost:18082
+      URL_API_STREAMING: http://localhost:8083,http://localhost:18083
+    ports: ["5173:5173"]
+
+  # --- Telemetría (una sola copia en local) -----------------------------------------------
+  aspire-dashboard:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.0
+    environment:
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    ports: ["18888:18888"]
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: ["../observabilidad/otel-collector.yaml:/etc/otelcol/config.yaml:ro"]
+    depends_on: [aspire-dashboard]
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-remote-write-receiver"]
+    volumes: ["./prometheus/prometheus-local.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+volumes:
+  usuarios_a:
+  usuarios_b:
+  videos_a:
+  videos_b:
+  mongo_a:
+  mongo_b:
+  mongo_c:

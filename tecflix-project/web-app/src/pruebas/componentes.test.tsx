@@ -3,17 +3,22 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const sim = vi.hoisted(() => {
-  const filtros: Array<(t: unknown, p: { headers: Record<string, string> }) => void> = [];
+  const filtros: Array<(t: unknown, p: { headers: Record<string, string>; uris?: string[] }) => void> = [];
+  const filtrosRespuesta: Array<(t: unknown, r: { uri: string }) => void> = [];
   const oyentes: Record<string, (e: Event) => void> = {};
   const estado = { soportado: true, falloCarga: null as unknown, red: true };
   const reproductor = {
     addEventListener: (n: string, f: (e: Event) => void) => { oyentes[n] = f; },
-    getNetworkingEngine: () => (estado.red ? { registerRequestFilter: (f: (typeof filtros)[number]) => filtros.push(f) } : null),
+    getNetworkingEngine: () => (estado.red ? {
+      registerRequestFilter: (f: (typeof filtros)[number]) => filtros.push(f),
+      registerResponseFilter: (f: (typeof filtrosRespuesta)[number]) => filtrosRespuesta.push(f),
+    } : null),
+    configure: vi.fn(),
     attach: vi.fn(async () => undefined),
     load: vi.fn(async () => { if (estado.falloCarga) throw estado.falloCarga; }),
     destroy: vi.fn(async () => undefined),
   };
-  return { filtros, oyentes, estado, reproductor };
+  return { filtros, filtrosRespuesta, oyentes, estado, reproductor };
 });
 
 vi.mock("shaka-player/dist/shaka-player.compiled", () => ({
@@ -224,6 +229,7 @@ describe("FormularioVideo", () => {
 describe("ReproductorShaka", () => {
   beforeEach(() => {
     sim.filtros.length = 0;
+    sim.filtrosRespuesta.length = 0;
     sim.estado.soportado = true;
     sim.estado.falloCarga = null;
     sim.estado.red = true;
@@ -238,6 +244,20 @@ describe("ReproductorShaka", () => {
     expect(peticion.headers).toEqual({ "X-Usuario-Id": "7" });
     unmount();
     expect(sim.reproductor.destroy).toHaveBeenCalled();
+  });
+  it("pide cada segmento a los dos HAProxy y recuerda el que respondió (SPEC 15.3)", async () => {
+    window.TECFLIX_CONFIG = { ...window.TECFLIX_CONFIG, URL_API_STREAMING: "http://a:8083,http://b:8083" };
+    render(<ReproductorShaka urlManifiesto="http://a:8083/videos/v1/manifest.mpd" usuarioId={7} />);
+    await waitFor(() => expect(sim.reproductor.load).toHaveBeenCalled());
+    expect(sim.reproductor.configure).toHaveBeenCalledWith(
+      expect.objectContaining({ streaming: { retryParameters: expect.objectContaining({ maxAttempts: 4 }) } }));
+    const segmento = { headers: {} as Record<string, string>, uris: ["http://a:8083/videos/v1/seg1.m4s"] };
+    sim.filtros[0]?.(1, segmento);
+    expect(segmento.uris).toEqual(["http://a:8083/videos/v1/seg1.m4s", "http://b:8083/videos/v1/seg1.m4s"]);
+    sim.filtrosRespuesta[0]?.(1, { uri: "http://b:8083/videos/v1/seg1.m4s" });
+    const siguiente = { headers: {} as Record<string, string>, uris: ["http://a:8083/videos/v1/seg2.m4s"] };
+    sim.filtros[0]?.(1, siguiente);
+    expect(siguiente.uris?.[0]).toBe("http://b:8083/videos/v1/seg2.m4s");
   });
   it("traduce los errores HTTP de Shaka", () => {
     const http = (estado: number) => ({ code: 1001, data: ["u", estado] });

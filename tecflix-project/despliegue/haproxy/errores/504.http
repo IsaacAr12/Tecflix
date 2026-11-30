@@ -1,0 +1,6 @@
+HTTP/1.1 504 Gateway Timeout
+Content-Type: application/json; charset=utf-8
+Cache-Control: no-cache
+Connection: close
+
+{"error":{"codigo":"SERVICIO_NO_DISPONIBLE","mensaje":"El servicio tardó demasiado en responder"}}

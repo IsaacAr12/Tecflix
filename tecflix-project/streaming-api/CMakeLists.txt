@@ -15,6 +15,7 @@ add_library(streaming_core STATIC
     src/pool_transcodificacion.cpp
     src/cliente_metadata.cpp
     src/cliente_usuarios.cpp
+    src/cache_autorizacion.cpp
     src/servicio_streaming.cpp
     src/controlador_streaming.cpp
 )
@@ -33,6 +34,7 @@ if(TECFLIX_PRUEBAS)
         tests/test_pool_transcodificacion.cpp
         tests/test_transcodificador.cpp
         tests/test_clientes_http.cpp
+        tests/test_cache_autorizacion.cpp
         tests/test_servicio_streaming.cpp
         tests/test_controlador_streaming.cpp
         ${TECFLIX_PRUEBAS_COMMON}

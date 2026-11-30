@@ -4,6 +4,8 @@
 #include <cctype>
 #include <sstream>
 
+#include <zlib.h>
+
 namespace tecflix::http {
 
 namespace {
@@ -86,6 +88,21 @@ std::string normalizarRuta(const std::string& ruta) {
         resultado += "/" + segmento;
     }
     return resultado.empty() ? "/" : resultado;
+}
+
+bool comprimirGzip(const std::string& datos, std::string& salida) {
+    z_stream flujo{};
+    // windowBits = 15 + 16: formato gzip (cabecera y CRC), que es lo que pide Content-Encoding: gzip.
+    if (deflateInit2(&flujo, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return false;
+    salida.resize(deflateBound(&flujo, static_cast<uLong>(datos.size())));
+    flujo.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(datos.data()));
+    flujo.avail_in = static_cast<uInt>(datos.size());
+    flujo.next_out = reinterpret_cast<Bytef*>(salida.data());
+    flujo.avail_out = static_cast<uInt>(salida.size());
+    const int resultado = deflate(&flujo, Z_FINISH);
+    salida.resize(flujo.total_out);
+    deflateEnd(&flujo);
+    return resultado == Z_STREAM_END;
 }
 
 }  // namespace tecflix::http

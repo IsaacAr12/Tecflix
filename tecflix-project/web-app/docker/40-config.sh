@@ -3,7 +3,7 @@
 # Son URL públicas (localhost:8081...), no los nombres internos de Docker.
 set -eu
 
-escapar() {
+validarUrl() {
   # Solo se permiten URL http(s) sin comillas, barras invertidas ni espacios.
   case "$1" in
     http://*|https://*) ;;
@@ -12,7 +12,21 @@ escapar() {
   case "$1" in
     *[\"\\\ \`\$\<\>]*) echo "config.js: la URL tiene caracteres no permitidos" >&2; exit 1 ;;
   esac
-  printf '%s' "$1"
+}
+
+escapar() {
+  # V2.0 (SPEC 15.3): una URL o una lista separada por comas; se valida cada una.
+  lista=$1
+  restante=$lista
+  while [ -n "$restante" ]; do
+    actual=${restante%%,*}
+    validarUrl "$actual"
+    case "$restante" in
+      *,*) restante=${restante#*,} ;;
+      *) restante="" ;;
+    esac
+  done
+  printf '%s' "$lista"
 }
 
 USUARIOS=$(escapar "${URL_API_USUARIOS:-http://localhost:8081}")

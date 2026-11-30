@@ -11,8 +11,10 @@
 #include <mongocxx/client.hpp>
 #include <mongocxx/collection.hpp>
 #include <mongocxx/exception/exception.hpp>
+#include <mongocxx/exception/operation_exception.hpp>
 #include <mongocxx/options/find.hpp>
 #include <mongocxx/uri.hpp>
+#include <vector>
 
 #include "tecflix/configuracion.hpp"
 #include "tecflix/errores.hpp"
@@ -155,7 +157,17 @@ VideoMetadata RepositorioMongo::desdeDocumento(bsoncxx::document::view documento
     return video;
 }
 
-void RepositorioMongo::asegurarIndices() {
+std::vector<std::string> RepositorioMongo::nombresIndicesListado() {
+    std::vector<std::string> nombres;
+    for (const char* rama : {"publico", "autor"}) {
+        for (const char* campo : {"fecha_carga", "titulo", "autor_nombre"}) {
+            nombres.push_back(std::string("listado_") + rama + "_" + campo);
+        }
+    }
+    return nombres;
+}
+
+void RepositorioMongo::asegurarIndices(bool indicesListadoV2) {
     medir("crear_indices", [&] {
         auto cliente = pool_->acquire();
         auto coleccion = (*cliente)[baseDatos_][kColeccion];
@@ -165,6 +177,38 @@ void RepositorioMongo::asegurarIndices() {
         coleccion.create_index(make_document(kvp("fecha_carga", -1)));
         coleccion.create_index(make_document(kvp("titulo", 1)), conCollation.view());
         coleccion.create_index(make_document(kvp("autor_nombre", 1)), conCollation.view());
+
+        // O4 (SPEC 22): un índice por rama del $or de 7.3 y por campo de orden, terminando en
+        // _id (el desempate). Así cada rama se recorre ya ordenada y MongoDB las mezcla
+        // (SORT_MERGE) sin ordenar en memoria ni examinar documentos que no se devuelven.
+        // Todos con la collation "es": la consulta del listado la usa, y MongoDB no puede
+        // usar para comparar textos un índice con otra collation (el {visibilidad, estado}
+        // de la V1.0 no le sirve a esa consulta).
+        const std::vector<std::string> nombres = nombresIndicesListado();
+        size_t i = 0;
+        for (const char* rama : {"publico", "autor"}) {
+            for (const char* campo : {"fecha_carga", "titulo", "autor_nombre"}) {
+                const std::string& nombre = nombres[i++];
+                if (!indicesListadoV2) {
+                    // Apagada (INDICES_LISTADO_V2=0): se borran, para medir la V1.0 con los mismos datos.
+                    try {
+                        coleccion.indexes().drop_one(nombre);
+                    } catch (const mongocxx::operation_exception&) {
+                        // no existía: no hay nada que borrar
+                    }
+                    continue;
+                }
+                bsoncxx::builder::basic::document claves;
+                if (std::string(rama) == "publico") {
+                    claves.append(kvp("visibilidad", 1), kvp("estado", 1));
+                } else {
+                    claves.append(kvp("autor_id", 1));
+                }
+                claves.append(kvp(std::string(campo), 1), kvp("_id", 1));
+                coleccion.create_index(claves.view(),
+                                       make_document(kvp("name", nombre), kvp("collation", collationEspanol())).view());
+            }
+        }
         return true;
     });
 }

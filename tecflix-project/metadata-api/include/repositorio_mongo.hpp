@@ -6,6 +6,7 @@
 #include <memory>
 #include <mongocxx/pool.hpp>
 #include <string>
+#include <vector>
 
 #include "repositorio_metadata.hpp"
 #include "tecflix/telemetria.hpp"
@@ -23,8 +24,12 @@ public:
     // Lanza ErrorConfiguracion si la URI es inválida.
     RepositorioMongo(const std::string& uri, std::string baseDatos);
 
-    // Crea los índices de la sección 7.1. Es idempotente.
-    void asegurarIndices();
+    // Crea los índices de la sección 7.1 y, si indicesListadoV2, los de la optimización O4
+    // (SPEC 22); si no, borra los de O4. Es idempotente.
+    void asegurarIndices(bool indicesListadoV2 = true);
+
+    // Nombres de los índices de O4 (para medir con explain() y para las pruebas).
+    static std::vector<std::string> nombresIndicesListado();
 
     std::string crear(const VideoMetadata& video) override;
     std::optional<VideoMetadata> obtenerPorId(const std::string& id) override;

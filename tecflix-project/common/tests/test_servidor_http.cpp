@@ -1,6 +1,12 @@
 #include <gtest/gtest.h>
+#include <zlib.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 
 #include "servidor_en_segundo_plano.hpp"
+#include "tecflix/configuracion.hpp"
 #include "tecflix/errores.hpp"
 #include "tecflix/utilidades_http.hpp"
 
@@ -118,4 +124,120 @@ TEST_F(ServidorHttpTest, ErroresPropiosDeHttplibTambienSonJson) {
     auto raro = cliente->send(req);
     ASSERT_TRUE(raro);
     EXPECT_GE(raro->status, 400);
+}
+
+// ---------------------------------------------------------------------------
+// V2.0: nodo y dependencias secundarias en /salud (14.4), hilos (O5) y gzip (O7)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string descomprimirGzip(const std::string& datos) {
+    z_stream flujo{};
+    inflateInit2(&flujo, 15 + 16);
+    std::string salida(64 * 1024, '\0');
+    flujo.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(datos.data()));
+    flujo.avail_in = static_cast<uInt>(datos.size());
+    flujo.next_out = reinterpret_cast<Bytef*>(salida.data());
+    flujo.avail_out = static_cast<uInt>(salida.size());
+    inflate(&flujo, Z_FINISH);
+    salida.resize(flujo.total_out);
+    inflateEnd(&flujo);
+    return salida;
+}
+
+}  // namespace
+
+TEST(ServidorHttpV2, SaludPublicaElNodoYSoloFallaPorDependenciasCriticas) {
+    ServidorHttp servidor{"streaming-api", "2.0", "*", "B"};
+    bool discoOk = true;
+    servidor.agregarVerificacionSalud("almacenamiento", [&discoOk] { return discoOk; });
+    servidor.agregarVerificacionSalud("ffmpeg", [] { return false; }, false);
+    pruebas::ServidorEnSegundoPlano activo(servidor);
+    auto cliente = activo.cliente();
+
+    auto res = cliente->Get("/salud");
+    EXPECT_EQ(res->status, 200);  // ffmpeg no es crítica: la instancia sigue sirviendo videos
+    json cuerpo = json::parse(res->body);
+    EXPECT_EQ(cuerpo["nodo"], "B");
+    EXPECT_EQ(cuerpo["version"], "2.0");
+    EXPECT_EQ(cuerpo["estado"], "degradado");
+    EXPECT_EQ(cuerpo["dependencias"]["ffmpeg"], "sin conexion");
+
+    discoOk = false;
+    EXPECT_EQ(cliente->Get("/salud")->status, 503);
+}
+
+TEST(ServidorHttpV2, SinNodoNoSePublica) {
+    ServidorHttp servidor{"metadata-api", "1.0", "*"};
+    pruebas::ServidorEnSegundoPlano activo(servidor);
+    EXPECT_FALSE(json::parse(activo.cliente()->Get("/salud")->body).contains("nodo"));
+}
+
+TEST(ServidorHttpV2, ComprimeSoloJsonGrandeSiElClienteAceptaGzip) {
+    ServidorHttp servidor{"metadata-api", "2.0", "*"};
+    const std::string texto(4000, 'a');
+    servidor.rutas().Get("/grande", [&texto](const httplib::Request&, httplib::Response& res) {
+        http::responderJson(res, 200, {{"texto", texto}});
+    });
+    servidor.rutas().Get("/pequeno", [](const httplib::Request&, httplib::Response& res) {
+        http::responderJson(res, 200, {{"ok", true}});
+    });
+    servidor.rutas().Get("/binario", [&texto](const httplib::Request&, httplib::Response& res) {
+        res.set_content(texto, "video/mp4");
+    });
+    pruebas::ServidorEnSegundoPlano activo(servidor);
+    auto cliente = activo.cliente();
+    cliente->set_decompress(false);  // se verifica el cuerpo gzip tal como llega
+    const httplib::Headers aceptaGzip{{"Accept-Encoding", "gzip, deflate"}};
+
+    // Apagada (valor por defecto, comportamiento de la V1.0): nunca comprime.
+    auto res = cliente->Get("/grande", aceptaGzip);
+    EXPECT_FALSE(res->has_header("Content-Encoding"));
+
+    servidor.configurarCompresion(true);
+    res = cliente->Get("/grande", aceptaGzip);
+    ASSERT_TRUE(res) << httplib::to_string(res.error());
+    ASSERT_EQ(res->get_header_value("Content-Encoding"), "gzip");
+    EXPECT_LT(res->body.size(), texto.size() / 10);
+    EXPECT_EQ(json::parse(descomprimirGzip(res->body))["texto"], texto);
+
+    EXPECT_FALSE(cliente->Get("/grande")->has_header("Content-Encoding"));            // no lo pidió
+    EXPECT_FALSE(cliente->Get("/pequeno", aceptaGzip)->has_header("Content-Encoding")); // < 1 KB
+    EXPECT_FALSE(cliente->Get("/binario", aceptaGzip)->has_header("Content-Encoding")); // no es JSON
+}
+
+TEST(ServidorHttpV2, CompresionGzipValida) {
+    std::string salida;
+    ASSERT_TRUE(http::comprimirGzip("hola hola hola", salida));
+    EXPECT_EQ(descomprimirGzip(salida), "hola hola hola");
+}
+
+TEST(ServidorHttpV2, ConfigurarHilosLimitaLasPeticionesSimultaneas) {
+    ServidorHttp servidor{"user-api", "2.0", "*"};
+    servidor.configurarHilos(0);  // 0 = valor por defecto de httplib, no cambia nada
+    servidor.configurarHilos(1);
+    servidor.rutas().Get("/lento", [](const httplib::Request&, httplib::Response& res) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        res.status = 204;
+    });
+    pruebas::ServidorEnSegundoPlano activo(servidor);
+    const auto inicio = std::chrono::steady_clock::now();
+    std::thread otra([&activo] { activo.cliente()->Get("/lento"); });
+    activo.cliente()->Get("/lento");
+    otra.join();
+    // Con un solo hilo, la segunda petición espera a que termine la primera.
+    EXPECT_GE(std::chrono::steady_clock::now() - inicio, std::chrono::milliseconds(550));
+}
+
+TEST(ServidorHttpV2, OpcionesDelEntorno) {
+    ServidorHttp servidor{"user-api", "2.0", "*"};
+    setenv("HILOS_HTTP", "-1", 1);
+    EXPECT_THROW(servidor.aplicarOpcionesDelEntorno(), ErrorConfiguracion);
+    setenv("HILOS_HTTP", "4", 1);
+    setenv("COMPRIMIR_RESPUESTAS", "0", 1);
+    EXPECT_NO_THROW(servidor.aplicarOpcionesDelEntorno());
+    unsetenv("HILOS_HTTP");
+    unsetenv("COMPRIMIR_RESPUESTAS");
+    EXPECT_NO_THROW(servidor.aplicarOpcionesDelEntorno());
 }

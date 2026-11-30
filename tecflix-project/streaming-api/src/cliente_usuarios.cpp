@@ -23,8 +23,9 @@ httplib::Headers comoUsuario(uint32_t usuarioId) { return {{"X-Usuario-Id", std:
 
 }  // namespace
 
-ClienteUsuariosHttp::ClienteUsuariosHttp(std::string url, std::string tokenInterno)
-    : http_(std::move(url), std::move(tokenInterno), "API de usuarios") {}
+ClienteUsuariosHttp::ClienteUsuariosHttp(const std::string& url, std::string tokenInterno,
+                                         ClienteHttpInterno::Opciones opciones)
+    : http_(url, std::move(tokenInterno), "API de usuarios", std::move(opciones)) {}
 
 InfoCuota ClienteUsuariosHttp::obtenerCuota(uint32_t usuarioId) {
     const std::string ruta = "/usuarios/" + std::to_string(usuarioId) + "/cuota";

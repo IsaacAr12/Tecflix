@@ -32,7 +32,8 @@ public:
 
 class ClienteUsuariosHttp : public IClienteUsuarios {
 public:
-    ClienteUsuariosHttp(std::string url, std::string tokenInterno);
+    // url: una URL o una lista separada por comas (SPEC 15.3).
+    ClienteUsuariosHttp(const std::string& url, std::string tokenInterno, ClienteHttpInterno::Opciones opciones = {});
 
     InfoCuota obtenerCuota(uint32_t usuarioId) override;
     std::string obtenerNombre(uint32_t usuarioId) override;

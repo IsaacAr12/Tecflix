@@ -69,3 +69,43 @@ Estas métricas son la base de la V2.0: de ellas salen las oportunidades de opti
 2. Registrar un usuario, subir un video, esperar a que pase a "Listo", reproducirlo y borrarlo.
 3. En Aspire → **Seguimientos**: debe verse la subida con las llamadas de Streaming a Usuarios y a Metadata.
 4. En Prometheus: `http_peticiones_total` debe mostrar rutas de los tres APIs.
+
+## V2.0: consultas de redundancia y optimizaciones (SPEC 20)
+
+En la V2.0 `job` es el servicio y `instance` el nodo (`A` o `B`, de `service.instance.id`),
+porque Prometheus lee los collectors con `honor_labels: true`. `maquina` indica de qué
+máquina vino el dato.
+
+```promql
+# Estado de cada instancia según cada HAProxy (1 = en servicio)
+haproxy_server_status{state="UP"}
+
+# Peticiones por nodo y API
+sum by (job, instance) (rate(http_peticiones_total[1m]))
+
+# Respuestas 503 generadas por HAProxy (contrapresión o sin instancias)
+sum by (proxy, maquina) (rate(haproxy_frontend_http_responses_total{code="5xx"}[1m]))
+
+# Cola de HAProxy por backend (peticiones esperando un lugar, 15.1)
+haproxy_backend_current_queue
+
+# Llamadas entre APIs que tuvieron que usar el otro HAProxy (15.3)
+sum by (servicio, url_fallida) (rate(cliente_http_failover_total[5m]))
+
+# O1: tasa de aciertos de la caché de autorización, por nodo
+sum by (instance) (rate(cache_autorizacion_total{resultado="acierto"}[5m]))
+  / sum by (instance) (rate(cache_autorizacion_total[5m]))
+
+# O2: duración de las llamadas entre APIs, con y sin conexiones persistentes
+histogram_quantile(0.95, sum by (le, persistente) (rate(cliente_http_duracion_ms_bucket[5m])))
+
+# O3: aciertos de la caché del árbol B y lecturas reales de disco por búsqueda
+sum(rate(btree_cache_total{resultado="acierto"}[5m])) / sum(rate(btree_cache_total[5m]))
+sum(rate(btree_lecturas_disco_total{operacion="buscar"}[5m])) / sum(rate(btree_busqueda_duracion_ms_count[5m]))
+
+# O4: duración de la consulta del listado en MongoDB
+histogram_quantile(0.95, sum by (le) (rate(mongo_consulta_duracion_ms_bucket{operacion="listar"}[5m])))
+```
+
+Las métricas de liderazgo y replicación (`liderazgo_*`, `replicacion_*`, `paquetes_*`,
+`reconciliacion_*`) llegan con las secciones 17 y 19.
