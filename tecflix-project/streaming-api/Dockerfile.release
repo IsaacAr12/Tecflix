@@ -1,0 +1,15 @@
+# Imagen de ejecución a partir del ejecutable que ya pasó las pruebas en el CI (SPEC 24):
+# no se compila nada aquí, así lo que corre es exactamente lo que se probó.
+#   (en tecflix-project, con el ejecutable en binarios/streaming_api)
+#   docker build -f streaming-api/Dockerfile.release -t tecflix-streaming-api .
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg libprotobuf32t64 libcurl4t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /datos/videos && chown nobody /datos/videos
+COPY --chmod=755 binarios/streaming_api /usr/local/bin/streaming_api
+USER nobody
+ENV DIR_VIDEOS=/datos/videos
+VOLUME /datos/videos
+EXPOSE 8083
+CMD ["streaming_api"]

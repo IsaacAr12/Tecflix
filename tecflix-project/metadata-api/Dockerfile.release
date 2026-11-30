@@ -1,0 +1,12 @@
+# Imagen de ejecución a partir del ejecutable que ya pasó las pruebas en el CI (SPEC 24):
+# no se compila nada aquí, así lo que corre es exactamente lo que se probó.
+#   (en tecflix-project, con el ejecutable en binarios/metadata_api)
+#   docker build -f metadata-api/Dockerfile.release -t tecflix-metadata-api .
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libmongoc-1.0-0t64 libprotobuf32t64 libcurl4t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --chmod=755 binarios/metadata_api /usr/local/bin/metadata_api
+USER nobody
+EXPOSE 8082
+CMD ["metadata_api"]

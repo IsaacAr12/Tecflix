@@ -1,0 +1,15 @@
+# Imagen de ejecución a partir del ejecutable que ya pasó las pruebas en el CI (SPEC 24):
+# no se compila nada aquí, así lo que corre es exactamente lo que se probó.
+#   (en tecflix-project, con el ejecutable en binarios/user_api)
+#   docker build -f user-api/Dockerfile.release -t tecflix-user-api .
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libssl3t64 libmongoc-1.0-0t64 libprotobuf32t64 libcurl4t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /datos/usuarios && chown nobody /datos/usuarios
+COPY --chmod=755 binarios/user_api /usr/local/bin/user_api
+USER nobody
+ENV DIR_DATOS_USUARIOS=/datos/usuarios
+VOLUME /datos/usuarios
+EXPOSE 8081
+CMD ["user_api"]

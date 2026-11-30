@@ -2,7 +2,8 @@
 #   docker build -f user-api/Dockerfile -t tecflix/user-api .
 FROM ubuntu:24.04 AS compilacion
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        g++ cmake make git ca-certificates libssl-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev \
+        g++ cmake make git ca-certificates pkg-config libssl-dev libmongoc-dev \
+        libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY common common
@@ -12,7 +13,7 @@ RUN cmake -S user-api -B build -DTECFLIX_PRUEBAS=OFF -DCMAKE_BUILD_TYPE=Release 
 
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libssl3t64 libprotobuf32t64 libcurl4t64 ca-certificates \
+        libssl3t64 libmongoc-1.0-0t64 libprotobuf32t64 libcurl4t64 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /datos/usuarios && chown nobody /datos/usuarios
 COPY --from=compilacion /src/build/user_api /usr/local/bin/user_api
