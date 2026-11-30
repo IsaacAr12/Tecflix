@@ -14,11 +14,12 @@ namespace tecflix::metadata {
 // ServicioMetadata; no contiene lógica de negocio.
 //
 //   GET    /videos?ordenar=titulo|autor|fecha&orden=asc|desc&pagina=1&limite=20   X-Usuario-Id
-//   GET    /videos/{id}                                                           X-Usuario-Id
+//   GET    /videos/{id}                                                           X-Usuario-Id, o interno (sin visibilidad, con nodos)
 //   POST   /videos                                                                interno
 //   PUT    /videos/{id}                                                           X-Usuario-Id (autor)
 //   PATCH  /videos/{id}                                                           interno
 //   DELETE /videos/{id}                                                           interno
+//   GET    /interno/videos?estado=&falta_nodo=&latido_antes=&pagina=&limite=       interno (SPEC 18)
 class ControladorMetadata {
 public:
     ControladorMetadata(ServicioMetadata& servicio, std::string tokenInterno);

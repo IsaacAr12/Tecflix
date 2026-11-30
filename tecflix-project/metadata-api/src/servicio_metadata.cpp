@@ -10,11 +10,24 @@ namespace tecflix::metadata {
 
 namespace {
 
-const std::set<std::string> kCamposCreacion = {"titulo", "descripcion", "tema", "etiquetas", "visibilidad",
-                                                "autor_id", "autor_nombre", "tamano_original_bytes"};
+const std::set<std::string> kCamposCreacion = {"titulo",       "descripcion",  "tema",
+                                                "etiquetas",    "visibilidad",  "autor_id",
+                                                "autor_nombre", "tamano_original_bytes", "nodo_procesando"};
 const std::set<std::string> kCamposDescriptivos = {"titulo", "descripcion", "tema", "etiquetas", "visibilidad"};
-const std::set<std::string> kCamposProcesamiento = {"estado", "duracion_seg", "ruta_manifest", "tamano_bytes",
-                                                    "mensaje_error"};
+const std::set<std::string> kCamposProcesamiento = {"estado",          "duracion_seg", "ruta_manifest",
+                                                    "tamano_bytes",    "mensaje_error", "agregar_nodo",
+                                                    "quitar_nodo",     "nodo_procesando", "latido",
+                                                    "solo_si_latido_antes_seg"};
+const std::set<std::string> kEstadosValidos = {"procesando", "listo", "error"};
+
+// Nombre de nodo ("A", "B"): texto corto sin espacios.
+std::string leerNodo(const nlohmann::json& datos, const char* campo) {
+    const auto& valor = datos.at(campo);
+    if (!valor.is_string() || valor.get<std::string>().empty() || valor.get<std::string>().size() > 32) {
+        throw ErrorApi(TipoError::DatosInvalidos, std::string("El campo '") + campo + "' debe ser un nombre de nodo");
+    }
+    return valor.get<std::string>();
+}
 
 ErrorApi datosInvalidos(const std::string& mensaje) { return ErrorApi(TipoError::DatosInvalidos, mensaje); }
 
@@ -122,8 +135,51 @@ VideoMetadata ServicioMetadata::actualizarDescriptivos(const std::string& id, ui
 
 VideoMetadata ServicioMetadata::actualizarProcesamiento(const std::string& id, const nlohmann::json& cambios) {
     soloCamposPermitidos(cambios, kCamposProcesamiento);
-    exigirCampo(cambios, "estado");
+    const bool latido = cambios.contains("latido");
+    if (latido && !cambios.at("latido").is_boolean()) throw datosInvalidos("El campo 'latido' debe ser true o false");
+    const bool cambiaNodos = cambios.contains("agregar_nodo") || cambios.contains("quitar_nodo");
+    if (!cambios.contains("estado") && !cambiaNodos && !latido) exigirCampo(cambios, "estado");
+    if (cambios.contains("solo_si_latido_antes_seg") && !cambios.contains("estado")) {
+        throw datosInvalidos("solo_si_latido_antes_seg solo se usa junto con estado");
+    }
+    const std::string agregar = cambios.contains("agregar_nodo") ? leerNodo(cambios, "agregar_nodo") : "";
+    const std::string quitar = cambios.contains("quitar_nodo") ? leerNodo(cambios, "quitar_nodo") : "";
+    const std::string procesando = cambios.contains("nodo_procesando") ? leerNodo(cambios, "nodo_procesando") : "";
+    if (latido && cambios.at("latido").get<bool>() && procesando.empty()) {
+        throw datosInvalidos("El latido necesita 'nodo_procesando'");
+    }
+
+    // Solo un cambio de estado (V1.0): se devuelve lo que se escribió, sin volver a leer.
+    if (cambios.contains("estado") && !cambiaNodos && !latido && !cambios.contains("solo_si_latido_antes_seg")) {
+        return cambiarEstado(id, cambios);
+    }
+    if (cambios.contains("estado")) cambiarEstado(id, cambios);
+    if (latido && cambios.at("latido").get<bool>() && !repositorio_.registrarLatido(id, procesando)) {
+        if (!repositorio_.obtenerPorId(id)) throw noEncontrado();
+        throw ErrorApi(TipoError::Conflicto, "El video ya no se está procesando");
+    }
+    if (!agregar.empty() && !repositorio_.agregarNodo(id, agregar)) throw noEncontrado();
+    if (!quitar.empty() && !repositorio_.quitarNodo(id, quitar)) throw noEncontrado();
+    return obtenerInterno(id);
+}
+
+VideoMetadata ServicioMetadata::cambiarEstado(const std::string& id, const nlohmann::json& cambios) {
     const VideoMetadata nuevos = VideoMetadata::desdeJson(cambios);
+
+    // SPEC 18, transición nueva: procesando -> error condicional, para la reconciliación.
+    if (cambios.contains("solo_si_latido_antes_seg")) {
+        const auto& antiguedad = cambios.at("solo_si_latido_antes_seg");
+        if (!antiguedad.is_number_integer() || antiguedad.get<int64_t>() <= 0) {
+            throw datosInvalidos("solo_si_latido_antes_seg debe ser un entero positivo");
+        }
+        if (nuevos.estado != EstadoVideo::Error) throw datosInvalidos("La condición de latido solo aplica a estado 'error'");
+        validarLargo(nuevos.mensajeError, "mensaje_error", 1000);
+        if (!repositorio_.marcarInterrumpido(id, antiguedad.get<int64_t>(), nuevos.mensajeError)) {
+            if (!repositorio_.obtenerPorId(id)) throw noEncontrado();
+            throw ErrorApi(TipoError::Conflicto, "El video ya no está procesando o su latido es reciente");
+        }
+        return nuevos;
+    }
 
     std::optional<VideoMetadata> actual = repositorio_.obtenerPorId(id);
     if (!actual) throw noEncontrado();
@@ -145,6 +201,22 @@ VideoMetadata ServicioMetadata::actualizarProcesamiento(const std::string& id, c
 
     if (!repositorio_.actualizarProcesamiento(video)) throw noEncontrado();
     return video;
+}
+
+VideoMetadata ServicioMetadata::obtenerInterno(const std::string& id) {
+    std::optional<VideoMetadata> video = repositorio_.obtenerPorId(id);
+    if (!video) throw noEncontrado();
+    return *video;
+}
+
+std::vector<VideoMetadata> ServicioMetadata::listarInternos(const FiltroInterno& filtro) {
+    if (filtro.pagina < 1) throw datosInvalidos("pagina debe ser mayor o igual a 1");
+    if (filtro.limite < 1 || filtro.limite > 100) throw datosInvalidos("limite debe estar entre 1 y 100");
+    if (!filtro.estado.empty() && kEstadosValidos.count(filtro.estado) == 0) {
+        throw datosInvalidos("estado debe ser 'procesando', 'listo' o 'error'");
+    }
+    if (filtro.latidoAntesSeg < 0) throw datosInvalidos("latido_antes no puede ser negativo");
+    return repositorio_.listarInternos(filtro);
 }
 
 void ServicioMetadata::eliminar(const std::string& id) {

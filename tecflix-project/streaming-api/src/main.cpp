@@ -16,7 +16,11 @@
 //   NODO_ID                      A o B (SPEC 14.4); se publica en /salud
 //   HILOS_HTTP                   hilos del servidor HTTP (O5); 0 = valor por defecto de httplib
 //   COMPRIMIR_RESPUESTAS         1 por defecto; 0 apaga la compresión gzip de JSON (O7)
+// Copia de paquetes entre nodos y reconciliación (SPEC 19). Se activan si URL_PAR_STREAMING está definida:
+//   URL_PAR_STREAMING            URL directa de la otra instancia (http://<ip-par>:9083)
+//   NODO_ID                      A o B (obligatoria con replicación)
 #include <chrono>
+#include <memory>
 #include <csignal>
 #include <iostream>
 
@@ -25,7 +29,10 @@
 #include "cliente_usuarios.hpp"
 #include "controlador_streaming.hpp"
 #include "gestor_almacenamiento.hpp"
+#include "cliente_par_streaming.hpp"
 #include "pool_transcodificacion.hpp"
+#include "reconciliador.hpp"
+#include "replicador_paquetes.hpp"
 #include "servicio_streaming.hpp"
 #include "tecflix/configuracion.hpp"
 #include "tecflix/servidor_http.hpp"
@@ -83,13 +90,32 @@ int main() {
         PoolTranscodificacion pool(static_cast<size_t>(hilos));
         ServicioStreaming servicio(almacenamiento, usuarios, metadata, transcodificador, pool,
                                    static_cast<uint64_t>(maximoSubida));
-        ServidorHttp servidor(kServicio, kVersion, origenWeb, leerEntorno("NODO_ID", ""));
+        const std::string nodo = leerEntorno("NODO_ID", "");
+        const std::string urlPar = leerEntorno("URL_PAR_STREAMING", "");
+        std::unique_ptr<ClienteParStreamingHttp> clientePar;
+        std::unique_ptr<ReplicadorPaquetes> replicador;
+        std::unique_ptr<Reconciliador> reconciliador;
+        if (!urlPar.empty()) {
+            if (nodo.empty()) throw ErrorConfiguracion("NODO_ID es obligatoria cuando URL_PAR_STREAMING está definida");
+            clientePar = std::make_unique<ClienteParStreamingHttp>(urlPar, tokenInterno);
+            // La copia y la reconciliación usan Metadata sin caché: necesitan el dato actual.
+            replicador = std::make_unique<ReplicadorPaquetes>(almacenamiento, *clientePar, metadataHttp, nodo);
+            servicio.configurarRedundancia(nodo, clientePar.get());
+            reconciliador = std::make_unique<Reconciliador>(almacenamiento, metadataHttp, usuarios, *replicador, servicio, nodo);
+        }
+        ServidorHttp servidor(kServicio, kVersion, origenWeb, nodo);
         servidor.aplicarOpcionesDelEntorno();
         servidor.agregarVerificacionSalud("almacenamiento", [&almacenamiento] { return almacenamiento.disponible(); });
         // SPEC 14.4: sin FFMPEG la instancia todavía reproduce videos, así que no es crítica.
         servidor.agregarVerificacionSalud("ffmpeg", [ffmpegDisponible] { return ffmpegDisponible; }, false);
         ControladorStreaming controlador(servicio, static_cast<uint64_t>(maximoSubida));
+        if (replicador) controlador.configurarInternos(tokenInterno, replicador.get());
         controlador.registrarRutas(servidor.rutas());
+        if (replicador) {
+            replicador->iniciar();
+            reconciliador->iniciar();
+            std::cout << kServicio << ": copia de paquetes activa con " << urlPar << std::endl;
+        }
 
         servidorActivo = &servidor;
         std::signal(SIGINT, alRecibirSenal);
@@ -97,6 +123,8 @@ int main() {
 
         std::cout << kServicio << " escuchando en el puerto " << puerto << std::endl;
         const bool ok = servidor.escuchar("0.0.0.0", puerto);
+        if (reconciliador) reconciliador->detener();
+        if (replicador) replicador->detener();
         Telemetria::finalizar();
         if (!ok) {
             std::cerr << "No se pudo abrir el puerto " << puerto << "\n";

@@ -150,8 +150,89 @@ TEST(ClienteUsuariosHttp, ApiCaido) {
     falso.rutas().Get(R"(/usuarios/(\d+))", [](const httplib::Request&, httplib::Response& res) { res.status = 500; });
     falso.rutas().Post(R"(/usuarios/(\d+)/uso)", [](const httplib::Request&, httplib::Response& res) { res.status = 503; });
     pruebas::ServidorEnSegundoPlano activo(falso);
-    ClienteUsuariosHttp conRespuestasMalas(activo.url(), "tok");
+    ClienteUsuariosHttp conRespuestasMalas(activo.url(), "tok", {}, std::chrono::milliseconds(1));
     EXPECT_EQ(tipoDe([&] { conRespuestasMalas.obtenerCuota(1); }), TipoError::ServicioNoDisponible);
     EXPECT_EQ(tipoDe([&] { conRespuestasMalas.obtenerNombre(1); }), TipoError::ServicioNoDisponible);
     EXPECT_EQ(tipoDe([&] { conRespuestasMalas.registrarUso(1, 5); }), TipoError::ServicioNoDisponible);
+}
+
+// ---------------------------------------------------------------- V2.0
+
+TEST(ClienteUsuariosHttp, UsoConIdOperacionYReintentos) {
+    ServidorHttp falso("usuarios-falso", "2.0", "*");
+    std::vector<std::string> ids;
+    int fallasPendientes = 2;
+    falso.rutas().Post(R"(/usuarios/(\d+)/uso)", [&](const httplib::Request& req, httplib::Response& res) {
+        ids.push_back(req.get_header_value("X-Id-Operacion"));
+        if (fallasPendientes-- > 0) return errorSpec(res, 503, "NO_ES_PRIMARIO");  // elección en curso
+        http::responderJson(res, 200, {{"usado_bytes", 5}});
+    });
+    pruebas::ServidorEnSegundoPlano activo(falso);
+    ClienteUsuariosHttp cliente(activo.url(), "tok", {}, std::chrono::milliseconds(1));
+
+    cliente.registrarUso(1, 5);
+    ASSERT_EQ(ids.size(), 3u);
+    EXPECT_EQ(ids[0].size(), 32u);
+    EXPECT_EQ(ids[0], ids[1]);  // los reintentos llevan el MISMO id
+    EXPECT_EQ(ids[1], ids[2]);
+
+    ids.clear();
+    cliente.registrarUso(1, 5);
+    cliente.registrarUsoConId(1, -5, "interrumpido-abc");
+    ASSERT_EQ(ids.size(), 2u);
+    EXPECT_EQ(ids[1], "interrumpido-abc");
+    EXPECT_NE(ClienteUsuariosHttp::nuevoIdOperacion(), ClienteUsuariosHttp::nuevoIdOperacion());
+}
+
+TEST(ClienteUsuariosHttp, SinRespuestaReintentaYAlFinalFalla) {
+    ClienteUsuariosHttp cliente("http://127.0.0.1:1", "tok", {}, std::chrono::milliseconds(1));
+    EXPECT_EQ(tipoDe([&] { cliente.registrarUso(1, 5); }), TipoError::ServicioNoDisponible);
+}
+
+TEST(ClienteMetadataHttp, ConsultasInternasDeLaV2) {
+    ServidorHttp falso("metadata-falso", "2.0", "*");
+    std::string ultimaConsulta;
+    json ultimoPatch;
+    auto& rutas = falso.rutas();
+    rutas.Get(R"(/videos/(\w+))", [&](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, "tok");
+        if (req.has_header("X-Usuario-Id")) return errorSpec(res, 400, "DATOS_INVALIDOS");
+        if (req.matches[1] == kRoto) return errorSpec(res, 500, "ERROR_INTERNO");
+        if (req.matches[1] != kId) return errorSpec(res, 404, "NO_ENCONTRADO");
+        http::responderJson(res, 200, {{"id", kId}, {"autor_id", 7}, {"estado", "listo"}, {"nodos", json::array({"A", 3})}});
+    });
+    rutas.Get("/interno/videos", [&](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, "tok");
+        ultimaConsulta = req.params.count("falta_nodo") ? req.get_param_value("falta_nodo") : "";
+        if (req.get_param_value("pagina") == "9") return errorSpec(res, 500, "ERROR_INTERNO");
+        json videos = json::array({json{{"id", kId}, {"autor_id", 7}, {"estado", "listo"}}, "basura"});
+        http::responderJson(res, 200, {{"videos", videos}});
+    });
+    rutas.Patch(R"(/videos/(\w+))", [&](const httplib::Request& req, httplib::Response& res) {
+        ultimoPatch = json::parse(req.body);
+        if (req.matches[1] == kRoto) return errorSpec(res, 500, "ERROR_INTERNO");
+        if (req.matches[1] != kId) return errorSpec(res, 409, "CONFLICTO");
+        http::responderJson(res, 200, ultimoPatch);
+    });
+    pruebas::ServidorEnSegundoPlano activo(falso);
+    ClienteMetadataHttp cliente(activo.url(), "tok");
+
+    const auto video = cliente.obtenerInterno(kId);
+    ASSERT_TRUE(video.has_value());
+    EXPECT_EQ(video->nodos, std::vector<std::string>{"A"});
+    EXPECT_FALSE(cliente.obtenerInterno("aaaaaaaaaaaaaaaaaaaaaaaa").has_value());
+    EXPECT_EQ(tipoDe([&] { cliente.obtenerInterno(kRoto); }), TipoError::ServicioNoDisponible);
+
+    const auto videos = cliente.listarInternos("listo", "B", 300, 1);
+    ASSERT_EQ(videos.size(), 1u);
+    EXPECT_EQ(videos[0].id, kId);
+    EXPECT_EQ(ultimaConsulta, "B");
+    EXPECT_TRUE(cliente.listarInternos("", "", 0, 1).size() == 1u);
+    EXPECT_EQ(ultimaConsulta, "");
+    EXPECT_EQ(tipoDe([&] { cliente.listarInternos("", "", 0, 9); }), TipoError::ServicioNoDisponible);
+
+    EXPECT_TRUE(cliente.marcarInterrumpido(kId, "se detuvo", 300));
+    EXPECT_EQ(ultimoPatch["solo_si_latido_antes_seg"], 300);
+    EXPECT_FALSE(cliente.marcarInterrumpido("aaaaaaaaaaaaaaaaaaaaaaaa", "x", 300));
+    EXPECT_EQ(tipoDe([&] { cliente.marcarInterrumpido(kRoto, "x", 300); }), TipoError::ServicioNoDisponible);
 }

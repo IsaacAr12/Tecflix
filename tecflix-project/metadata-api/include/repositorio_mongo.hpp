@@ -38,6 +38,11 @@ public:
     bool actualizarProcesamiento(const VideoMetadata& video) override;
     bool eliminar(const std::string& id) override;
     bool disponible() override;
+    bool agregarNodo(const std::string& id, const std::string& nodo) override;
+    bool quitarNodo(const std::string& id, const std::string& nodo) override;
+    bool registrarLatido(const std::string& id, const std::string& nodo) override;
+    bool marcarInterrumpido(const std::string& id, int64_t antiguedadSeg, const std::string& mensaje) override;
+    std::vector<VideoMetadata> listarInternos(const FiltroInterno& filtro) override;
 
     // Un ObjectId válido: 24 caracteres hexadecimales.
     static bool idValido(const std::string& id);
@@ -54,6 +59,7 @@ private:
     auto medir(const char* nombre, Operacion operacion);
 
     bool actualizarCampos(const std::string& id, const char* operacion, bsoncxx::document::value campos);
+    bool actualizarConOperador(const std::string& id, const char* operacion, bsoncxx::document::value cambio);
 
     std::unique_ptr<mongocxx::pool> pool_;
     std::string baseDatos_;

@@ -258,3 +258,60 @@ TEST_F(ServicioStreamingTest, EliminarUnVideoConErrorNoLiberaDosVeces) {
     servicio.eliminar(kId, 7);
     EXPECT_EQ(servicio.transcodificacionesPendientes(), 0u);
 }
+
+// ---------------------------------------------------------------- V2.0 (SPEC 19)
+
+TEST_F(ServicioStreamingTest, ConRedundanciaAnotaElNodoYAvisaAlPar) {
+    StrictMock<MockClienteParStreaming> par;
+    servicio.configurarRedundancia("A", &par);
+    auto subida = subidaConArchivo("contenido-de-video");
+    EXPECT_CALL(usuarios, registrarUso(7, 18));
+    EXPECT_CALL(usuarios, obtenerNombre(7)).WillOnce(Return("isaac"));
+    EXPECT_CALL(metadata, crear(TieneCampo("nodo_procesando", "A"))).WillOnce(Return(kId));
+    EXPECT_CALL(transcodificador, transcodificar(_, _)).WillOnce(Invoke([this](const fs::path& o, const fs::path& c) {
+        // Mientras transcodifica, el video cuenta como "en curso" (para los latidos).
+        EXPECT_TRUE(servicio.estaTranscodificando(kId));
+        EXPECT_EQ(servicio.transcodificacionesEnCurso(), std::vector<std::string>{kId});
+        return escribirPaqueteFalso(o, c);
+    }));
+    EXPECT_CALL(metadata, actualizarProcesamiento(kId, ::testing::AllOf(TieneCampo("estado", "listo"),
+                                                                       TieneCampo("agregar_nodo", "A"))));
+    EXPECT_CALL(par, avisarReplicar(kId)).WillOnce(Throw(std::runtime_error("par caído")));  // no es un error
+    servicio.completarSubida(7, *subida, datos());
+    pool.esperarVacia();
+    EXPECT_FALSE(servicio.estaTranscodificando(kId));
+    EXPECT_TRUE(servicio.transcodificacionesEnCurso().empty());
+}
+
+TEST_F(ServicioStreamingTest, EliminarTambienBorraEnElPar) {
+    StrictMock<MockClienteParStreaming> par;
+    servicio.configurarRedundancia("A", &par);
+    EXPECT_CALL(metadata, obtener(kId, 7)).WillRepeatedly(Return(infoVideo(kId, 7, "error")));
+    EXPECT_CALL(metadata, eliminar(kId)).Times(2);
+    EXPECT_CALL(par, eliminar(kId)).WillOnce(Return()).WillOnce(Throw(std::runtime_error("par caído")));
+    servicio.eliminar(kId, 7);
+    servicio.eliminar(kId, 7);  // si el par no responde, no es un error (lo limpia su reconciliación)
+}
+
+TEST_F(ServicioStreamingTest, ReproducirLeeDelParSiLaCopiaNoHaTerminado) {
+    StrictMock<MockClienteParStreaming> par;
+    EXPECT_CALL(metadata, obtener(kId, 9)).WillRepeatedly(Return(infoVideo(kId, 7, "listo")));
+
+    // Sin par configurado: como en la V1.0.
+    EXPECT_EQ(tipoDe([&] { servicio.reproducir(kId, "manifest.mpd", 9); }), TipoError::NoEncontrado);
+
+    servicio.configurarRedundancia("B", &par);
+    EXPECT_CALL(par, leer(kId, "manifest.mpd")).WillOnce(Return(std::string("<MPD/>"))).WillOnce(Return(std::nullopt));
+    const ArchivoReproduccion delPar = servicio.reproducir(kId, "manifest.mpd", 9);
+    ASSERT_TRUE(delPar.contenidoDelPar.has_value());
+    EXPECT_EQ(*delPar.contenidoDelPar, "<MPD/>");
+    // El par tampoco lo tiene todavía: 502 y el reproductor reintenta.
+    EXPECT_EQ(tipoDe([&] { servicio.reproducir(kId, "manifest.mpd", 9); }), TipoError::ServicioNoDisponible);
+
+    // Con el paquete local completo se sirve del disco, y un segmento que no está no existe.
+    fs::create_directories(carpeta.ruta() / kId);
+    escribirPaqueteFalso({}, carpeta.ruta() / kId);
+    EXPECT_EQ(servicio.reproducir(kId, "manifest.mpd", 9).ruta, carpeta.ruta() / kId / "manifest.mpd");
+    EXPECT_FALSE(servicio.reproducir(kId, "manifest.mpd", 9).contenidoDelPar.has_value());
+    EXPECT_EQ(tipoDe([&] { servicio.reproducir(kId, "seg-9-00001.m4s", 9); }), TipoError::NoEncontrado);
+}

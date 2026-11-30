@@ -65,7 +65,25 @@ void ControladorMetadata::registrarRutas(httplib::Server& servidor) {
     });
 
     servidor.Get(R"(/videos/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
+        // Otro API (Streaming, en la reconciliación) consulta sin regla de visibilidad (SPEC 18).
+        if (http::tieneTokenInterno(req, tokenInterno_) && !req.has_header("X-Usuario-Id")) {
+            http::responderJson(res, 200, servicio_.obtenerInterno(req.matches[1]).aJsonInterno());
+            return;
+        }
         http::responderJson(res, 200, servicio_.obtener(req.matches[1], http::usuarioSolicitante(req)).aJson());
+    });
+
+    servidor.Get("/interno/videos", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        FiltroInterno filtro;
+        filtro.estado = req.has_param("estado") ? req.get_param_value("estado") : "";
+        filtro.faltaNodo = req.has_param("falta_nodo") ? req.get_param_value("falta_nodo") : "";
+        filtro.latidoAntesSeg = enteroParametro(req, "latido_antes", 0);
+        filtro.pagina = enteroParametro(req, "pagina", 1);
+        filtro.limite = enteroParametro(req, "limite", 100);
+        nlohmann::json videos = nlohmann::json::array();
+        for (const auto& video : servicio_.listarInternos(filtro)) videos.push_back(video.aJsonInterno());
+        http::responderJson(res, 200, {{"videos", videos}, {"pagina", filtro.pagina}, {"limite", filtro.limite}});
     });
 
     servidor.Post("/videos", [this](const httplib::Request& req, httplib::Response& res) {
@@ -83,7 +101,7 @@ void ControladorMetadata::registrarRutas(httplib::Server& servidor) {
     servidor.Patch(R"(/videos/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
         http::verificarTokenInterno(req, tokenInterno_);
         const VideoMetadata video = servicio_.actualizarProcesamiento(req.matches[1], http::parsearObjetoJson(req.body));
-        http::responderJson(res, 200, video.aJson());
+        http::responderJson(res, 200, video.aJsonInterno());
     });
 
     servidor.Delete(R"(/videos/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {

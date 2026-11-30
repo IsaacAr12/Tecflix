@@ -84,6 +84,13 @@ nlohmann::json VideoMetadata::aJson() const {
     return json;
 }
 
+nlohmann::json VideoMetadata::aJsonInterno() const {
+    nlohmann::json json = aJson();
+    json["nodos"] = nodos;
+    json["nodo_procesando"] = nodoProcesando;
+    return json;
+}
+
 VideoMetadata VideoMetadata::desdeJson(const nlohmann::json& datos) {
     if (!datos.is_object()) throw ErrorApi(TipoError::DatosInvalidos, "Se esperaba un objeto JSON");
     VideoMetadata video;
@@ -93,6 +100,7 @@ VideoMetadata VideoMetadata::desdeJson(const nlohmann::json& datos) {
     if (datos.contains("autor_nombre")) video.autorNombre = leerTexto(datos, "autor_nombre");
     if (datos.contains("ruta_manifest")) video.rutaManifest = leerTexto(datos, "ruta_manifest");
     if (datos.contains("mensaje_error")) video.mensajeError = leerTexto(datos, "mensaje_error");
+    if (datos.contains("nodo_procesando")) video.nodoProcesando = leerTexto(datos, "nodo_procesando");
     if (datos.contains("visibilidad")) video.visibilidad = visibilidadDesdeTexto(leerTexto(datos, "visibilidad"));
     if (datos.contains("estado")) video.estado = estadoDesdeTexto(leerTexto(datos, "estado"));
     if (datos.contains("autor_id")) {

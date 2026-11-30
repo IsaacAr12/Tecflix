@@ -195,3 +195,104 @@ TEST_F(ServicioMetadataTest, EliminarYSalud) {
     EXPECT_CALL(repositorio, disponible()).WillOnce(Return(false));
     EXPECT_FALSE(servicio.baseDeDatosDisponible());
 }
+
+// ---------------------------------------------------------------- V2.0 (SPEC 18)
+
+TEST_F(ServicioMetadataTest, ListoConAgregarNodo) {
+    EXPECT_CALL(repositorio, obtenerPorId(kId))
+        .WillRepeatedly(Return(videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Procesando)));
+    EXPECT_CALL(repositorio, actualizarProcesamiento(_)).WillOnce(Return(true));
+    EXPECT_CALL(repositorio, agregarNodo(kId, "A")).WillOnce(Return(true));
+    servicio.actualizarProcesamiento(kId, {{"estado", "listo"}, {"agregar_nodo", "A"}});
+}
+
+TEST_F(ServicioMetadataTest, AgregarYQuitarNodosSinCambiarEstado) {
+    EXPECT_CALL(repositorio, obtenerPorId(kId))
+        .WillRepeatedly(Return(videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Listo)));
+    EXPECT_CALL(repositorio, agregarNodo(kId, "B")).WillOnce(Return(true));
+    EXPECT_CALL(repositorio, quitarNodo(kId, "A")).WillOnce(Return(true));
+    servicio.actualizarProcesamiento(kId, {{"agregar_nodo", "B"}, {"quitar_nodo", "A"}});
+
+    EXPECT_CALL(repositorio, agregarNodo("nada", "B")).WillOnce(Return(false));
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento("nada", {{"agregar_nodo", "B"}}); }), TipoError::NoEncontrado);
+    EXPECT_CALL(repositorio, quitarNodo("nada", "B")).WillOnce(Return(false));
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento("nada", {{"quitar_nodo", "B"}}); }), TipoError::NoEncontrado);
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"agregar_nodo", ""}}); }), TipoError::DatosInvalidos);
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"agregar_nodo", 7}}); }), TipoError::DatosInvalidos);
+}
+
+TEST_F(ServicioMetadataTest, LatidoDeLaTranscodificacion) {
+    EXPECT_CALL(repositorio, registrarLatido(kId, "A")).WillOnce(Return(true)).WillOnce(Return(false));
+    EXPECT_CALL(repositorio, obtenerPorId(kId))
+        .WillOnce(Return(videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Procesando)))
+        .WillOnce(Return(videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Listo)));
+    servicio.actualizarProcesamiento(kId, {{"latido", true}, {"nodo_procesando", "A"}});
+    // Ya no está procesando: 409.
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"latido", true}, {"nodo_procesando", "A"}}); }),
+              TipoError::Conflicto);
+
+    EXPECT_CALL(repositorio, registrarLatido("nada", "A")).WillOnce(Return(false));
+    EXPECT_CALL(repositorio, obtenerPorId("nada")).WillOnce(Return(std::nullopt));
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento("nada", {{"latido", true}, {"nodo_procesando", "A"}}); }),
+              TipoError::NoEncontrado);
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"latido", true}}); }), TipoError::DatosInvalidos);
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"latido", "si"}}); }), TipoError::DatosInvalidos);
+}
+
+TEST_F(ServicioMetadataTest, InterrumpidoEsCondicional) {
+    const json cambio = {{"estado", "error"}, {"mensaje_error", "se detuvo"}, {"solo_si_latido_antes_seg", 300}};
+    EXPECT_CALL(repositorio, marcarInterrumpido(kId, 300, "se detuvo")).WillOnce(Return(true)).WillOnce(Return(false));
+    EXPECT_CALL(repositorio, obtenerPorId(kId))
+        .WillRepeatedly(Return(videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Error)));
+    EXPECT_EQ(servicio.actualizarProcesamiento(kId, cambio).estado, EstadoVideo::Error);
+    // La otra instancia ya lo hizo: 409, y no se libera la cuota dos veces.
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, cambio); }), TipoError::Conflicto);
+
+    EXPECT_CALL(repositorio, marcarInterrumpido("nada", 300, "se detuvo")).WillOnce(Return(false));
+    EXPECT_CALL(repositorio, obtenerPorId("nada")).WillOnce(Return(std::nullopt));
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento("nada", cambio); }), TipoError::NoEncontrado);
+
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"estado", "listo"}, {"solo_si_latido_antes_seg", 300}}); }),
+              TipoError::DatosInvalidos);
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"estado", "error"}, {"solo_si_latido_antes_seg", 0}}); }),
+              TipoError::DatosInvalidos);
+    EXPECT_EQ(tipoDe([&] { servicio.actualizarProcesamiento(kId, {{"solo_si_latido_antes_seg", 300}, {"agregar_nodo", "A"}}); }),
+              TipoError::DatosInvalidos);
+}
+
+TEST_F(ServicioMetadataTest, ObtenerYListarInternos) {
+    EXPECT_CALL(repositorio, obtenerPorId(kId))
+        .WillOnce(Return(videoDePrueba(1, Visibilidad::Privado, EstadoVideo::Procesando)))
+        .WillOnce(Return(std::nullopt));
+    EXPECT_EQ(servicio.obtenerInterno(kId).autorId, 1u);  // privado y procesando: lo ve igual
+    EXPECT_EQ(tipoDe([&] { servicio.obtenerInterno(kId); }), TipoError::NoEncontrado);
+
+    FiltroInterno filtro;
+    filtro.estado = "listo";
+    filtro.faltaNodo = "B";
+    EXPECT_CALL(repositorio, listarInternos(Field(&FiltroInterno::faltaNodo, "B")))
+        .WillOnce(Return(std::vector<VideoMetadata>{videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Listo)}));
+    EXPECT_EQ(servicio.listarInternos(filtro).size(), 1u);
+
+    auto invalido = [&](FiltroInterno f) { return tipoDe([&] { servicio.listarInternos(f); }); };
+    FiltroInterno malo;
+    malo.pagina = 0;
+    EXPECT_EQ(invalido(malo), TipoError::DatosInvalidos);
+    malo = {};
+    malo.limite = 101;
+    EXPECT_EQ(invalido(malo), TipoError::DatosInvalidos);
+    malo = {};
+    malo.estado = "borrado";
+    EXPECT_EQ(invalido(malo), TipoError::DatosInvalidos);
+    malo = {};
+    malo.latidoAntesSeg = -1;
+    EXPECT_EQ(invalido(malo), TipoError::DatosInvalidos);
+}
+
+TEST_F(ServicioMetadataTest, CrearAceptaNodoProcesando) {
+    VideoMetadata guardado;
+    EXPECT_CALL(repositorio, crear(_)).WillOnce(DoAll(SaveArg<0>(&guardado), Return(kId)));
+    servicio.crear({{"titulo", "t"}, {"autor_id", 1}, {"autor_nombre", "ana"}, {"tamano_original_bytes", 10},
+                    {"nodo_procesando", "B"}});
+    EXPECT_EQ(guardado.nodoProcesando, "B");
+}

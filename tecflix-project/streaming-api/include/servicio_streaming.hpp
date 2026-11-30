@@ -5,11 +5,14 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "cliente_metadata.hpp"
+#include "cliente_par_streaming.hpp"
 #include "cliente_usuarios.hpp"
 #include "gestor_almacenamiento.hpp"
 #include "pool_transcodificacion.hpp"
@@ -61,6 +64,13 @@ private:
     bool entregada_ = false;  // el archivo ya se movió a la carpeta del video
 };
 
+// Archivo que se entrega al reproductor: del disco local o, si todavía no se copió, leído del
+// par (SPEC 19.2).
+struct ArchivoReproduccion {
+    std::filesystem::path ruta;
+    std::optional<std::string> contenidoDelPar;
+};
+
 // Orquesta los flujos de subida, reproducción y eliminación (SPEC 6.6, 6.7 y 6.8),
 // incluidas las compensaciones cuando un paso falla a medias.
 class ServicioStreaming {
@@ -81,10 +91,23 @@ public:
     // SPEC 6.7: ruta del manifiesto o de un segmento, si el usuario puede ver el video y está listo.
     std::filesystem::path archivoParaReproducir(const std::string& id, const std::string& nombre, uint32_t usuarioId);
 
-    // SPEC 6.8.
+    // V2.0 (SPEC 19.2): igual que archivoParaReproducir, pero si el video está listo y el archivo
+    // todavía no está en este nodo, lo lee del par. Si el par tampoco lo tiene, 502 y el
+    // reproductor reintenta con el otro HAProxy.
+    ArchivoReproduccion reproducir(const std::string& id, const std::string& nombre, uint32_t usuarioId);
+
+    // SPEC 6.8 (y 19.3: también se borra en el par).
     void eliminar(const std::string& id, uint32_t usuarioId);
 
     size_t transcodificacionesPendientes() const { return pool_.pendientes(); }
+
+    // V2.0 (SPEC 19). Sin llamarlo (una sola máquina) el servicio funciona como en la V1.0.
+    // nodo: NODO_ID; par: la otra instancia de Streaming (puede ser nullptr).
+    void configurarRedundancia(std::string nodo, IClienteParStreaming* par);
+    // Videos que este nodo tiene en cola o transcodificando (para los latidos, 19.4).
+    std::vector<std::string> transcodificacionesEnCurso() const;
+    bool estaTranscodificando(const std::string& id) const;
+    GestorAlmacenamiento& almacenamiento() { return almacenamiento_; }
 
 private:
     void transcodificar(const std::string& id, uint32_t autorId, int64_t tamanoOriginal,
@@ -100,9 +123,19 @@ private:
     PoolTranscodificacion& pool_;
     uint64_t maximoBytesSubida_;
 
+    // Valida acceso y estado (6.7) y devuelve la ruta local del archivo pedido.
+    std::filesystem::path verificarReproduccion(const std::string& id, const std::string& nombre, uint32_t usuarioId);
+    void terminarEnCurso(const std::string& id);
+
+    std::string nodo_;
+    IClienteParStreaming* par_ = nullptr;
+    mutable std::mutex mutexEnCurso_;
+    std::set<std::string> enCurso_;
+
     Histograma duracionTranscodificacion_;
     ContadorBidireccional enCola_;
     Contador compensacionesFallidas_;
+    Contador lecturasDesdePar_{"lecturas_desde_par_total", "Archivos servidos leyéndolos del otro nodo (19.2)"};
 };
 
 }  // namespace tecflix::streaming

@@ -13,6 +13,7 @@
 #include <mongocxx/exception/exception.hpp>
 #include <mongocxx/exception/operation_exception.hpp>
 #include <mongocxx/options/find.hpp>
+#include <mongocxx/pipeline.hpp>
 #include <mongocxx/uri.hpp>
 #include <vector>
 
@@ -124,6 +125,11 @@ bsoncxx::document::value RepositorioMongo::aDocumento(const VideoMetadata& video
                      kvp("autor_nombre", video.autorNombre),
                      kvp("fecha_carga", bsoncxx::types::b_date{std::chrono::milliseconds{video.fechaCargaMs}}),
                      kvp("tamano_original_bytes", video.tamanoOriginalBytes));
+    // SPEC 18: el primer latido es el momento de la carga; la transcodificación los renueva.
+    bsoncxx::builder::basic::array nodos;
+    for (const auto& nodo : video.nodos) nodos.append(nodo);
+    documento.append(kvp("nodos", nodos), kvp("nodo_procesando", video.nodoProcesando),
+                     kvp("latido_procesamiento", bsoncxx::types::b_date{std::chrono::milliseconds{video.fechaCargaMs}}));
     return documento.extract();
 }
 
@@ -154,6 +160,12 @@ VideoMetadata RepositorioMongo::desdeDocumento(bsoncxx::document::view documento
     video.rutaManifest = leerTexto(documento, "ruta_manifest");
     video.tamanoOriginalBytes = leerEntero(documento, "tamano_original_bytes");
     video.tamanoBytes = leerEntero(documento, "tamano_bytes");
+    if (auto nodos = documento["nodos"]; nodos && nodos.type() == bsoncxx::type::k_array) {
+        for (const auto& nodo : nodos.get_array().value) {
+            if (nodo.type() == bsoncxx::type::k_string) video.nodos.emplace_back(nodo.get_string().value);
+        }
+    }
+    video.nodoProcesando = leerTexto(documento, "nodo_procesando");
     return video;
 }
 
@@ -286,6 +298,85 @@ bool RepositorioMongo::eliminar(const std::string& id) {
         auto cliente = pool_->acquire();
         auto resultado = (*cliente)[baseDatos_][kColeccion].delete_one(make_document(kvp("_id", bsoncxx::oid{id})));
         return resultado && resultado->deleted_count() > 0;
+    });
+}
+
+bool RepositorioMongo::actualizarConOperador(const std::string& id, const char* operacion,
+                                             bsoncxx::document::value cambio) {
+    if (!idValido(id)) return false;
+    return medir(operacion, [&] {
+        auto cliente = pool_->acquire();
+        auto resultado = (*cliente)[baseDatos_][kColeccion].update_one(make_document(kvp("_id", bsoncxx::oid{id})),
+                                                                       cambio.view());
+        return resultado && resultado->matched_count() > 0;
+    });
+}
+
+bool RepositorioMongo::agregarNodo(const std::string& id, const std::string& nodo) {
+    return actualizarConOperador(id, "agregar_nodo", make_document(kvp("$addToSet", make_document(kvp("nodos", nodo)))));
+}
+
+bool RepositorioMongo::quitarNodo(const std::string& id, const std::string& nodo) {
+    return actualizarConOperador(id, "quitar_nodo", make_document(kvp("$pull", make_document(kvp("nodos", nodo)))));
+}
+
+namespace {
+
+// Último latido de hace más de `segundos`, con la hora del servidor de MongoDB. Un documento
+// de la V1.0 (sin latido) usa la fecha de carga.
+bsoncxx::document::value latidoMasViejoQue(int64_t segundos) {
+    return make_document(kvp(
+        "$expr", make_document(kvp(
+                     "$lt", make_array(make_document(kvp("$ifNull", make_array("$latido_procesamiento", "$fecha_carga"))),
+                                       make_document(kvp("$subtract", make_array("$$NOW", segundos * 1000))))))));
+}
+
+}  // namespace
+
+bool RepositorioMongo::registrarLatido(const std::string& id, const std::string& nodo) {
+    if (!idValido(id)) return false;
+    return medir("latido", [&] {
+        auto cliente = pool_->acquire();
+        mongocxx::pipeline cambio;
+        cambio.add_fields(make_document(kvp("nodo_procesando", nodo), kvp("latido_procesamiento", "$$NOW")));
+        auto resultado = (*cliente)[baseDatos_][kColeccion].update_one(
+            make_document(kvp("_id", bsoncxx::oid{id}), kvp("estado", "procesando")), cambio);
+        return resultado && resultado->matched_count() > 0;
+    });
+}
+
+bool RepositorioMongo::marcarInterrumpido(const std::string& id, int64_t antiguedadSeg, const std::string& mensaje) {
+    if (!idValido(id)) return false;
+    return medir("marcar_interrumpido", [&] {
+        auto cliente = pool_->acquire();
+        bsoncxx::builder::basic::document filtro;
+        filtro.append(kvp("_id", bsoncxx::oid{id}), kvp("estado", "procesando"),
+                      bsoncxx::builder::concatenate(latidoMasViejoQue(antiguedadSeg).view()));
+        auto resultado = (*cliente)[baseDatos_][kColeccion].update_one(
+            filtro.view(),
+            make_document(kvp("$set", make_document(kvp("estado", "error"), kvp("mensaje_error", mensaje)))));
+        return resultado && resultado->matched_count() > 0;
+    });
+}
+
+std::vector<VideoMetadata> RepositorioMongo::listarInternos(const FiltroInterno& filtro) {
+    return medir("listar_internos", [&] {
+        auto cliente = pool_->acquire();
+        bsoncxx::builder::basic::document condiciones;
+        if (!filtro.estado.empty()) condiciones.append(kvp("estado", filtro.estado));
+        if (!filtro.faltaNodo.empty()) condiciones.append(kvp("nodos", make_document(kvp("$ne", filtro.faltaNodo))));
+        if (filtro.latidoAntesSeg > 0) {
+            condiciones.append(bsoncxx::builder::concatenate(latidoMasViejoQue(filtro.latidoAntesSeg).view()));
+        }
+        mongocxx::options::find opciones;
+        opciones.sort(make_document(kvp("_id", 1)));
+        opciones.skip(static_cast<int64_t>(filtro.pagina - 1) * filtro.limite);
+        opciones.limit(filtro.limite);
+        std::vector<VideoMetadata> videos;
+        for (const auto& documento : (*cliente)[baseDatos_][kColeccion].find(condiciones.view(), opciones)) {
+            videos.push_back(desdeDocumento(documento));
+        }
+        return videos;
     });
 }
 

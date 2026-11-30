@@ -17,6 +17,12 @@ public:
     MOCK_METHOD(bool, actualizarProcesamiento, (const VideoMetadata& video), (override));
     MOCK_METHOD(bool, eliminar, (const std::string& id), (override));
     MOCK_METHOD(bool, disponible, (), (override));
+    MOCK_METHOD(bool, agregarNodo, (const std::string& id, const std::string& nodo), (override));
+    MOCK_METHOD(bool, quitarNodo, (const std::string& id, const std::string& nodo), (override));
+    MOCK_METHOD(bool, registrarLatido, (const std::string& id, const std::string& nodo), (override));
+    MOCK_METHOD(bool, marcarInterrumpido, (const std::string& id, int64_t antiguedadSeg, const std::string& mensaje),
+                (override));
+    MOCK_METHOD(std::vector<VideoMetadata>, listarInternos, (const FiltroInterno& filtro), (override));
 };
 
 // Video de ejemplo para las pruebas.

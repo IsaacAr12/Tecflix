@@ -148,3 +148,37 @@ TEST_F(ControladorMetadataTest, MongoCaidoEs502) {
     EXPECT_EQ(res->status, 502);
     EXPECT_EQ(codigo(res), "SERVICIO_NO_DISPONIBLE");
 }
+
+// ---------------------------------------------------------------- V2.0 (SPEC 18)
+
+TEST_F(ControladorMetadataTest, DetalleInternoSinVisibilidadYConNodos) {
+    VideoMetadata video = videoDePrueba(1, Visibilidad::Privado, EstadoVideo::Listo);
+    video.nodos = {"A", "B"};
+    ON_CALL(repositorio, obtenerPorId(kId)).WillByDefault(Return(video));
+    auto res = cliente->Get("/videos/" + kId, interno());
+    ASSERT_EQ(res->status, 200);
+    EXPECT_EQ(cuerpo(res)["nodos"], json::array({"A", "B"}));
+    // Un usuario nunca ve los campos internos.
+    EXPECT_FALSE(cuerpo(cliente->Get("/videos/" + kId, usuario("1"))).contains("nodos"));
+}
+
+TEST_F(ControladorMetadataTest, ListadoInterno) {
+    EXPECT_EQ(cliente->Get("/interno/videos?estado=listo")->status, 401);
+    EXPECT_CALL(repositorio, listarInternos(AllOf(Field(&FiltroInterno::estado, "procesando"),
+                                                  Field(&FiltroInterno::latidoAntesSeg, 300),
+                                                  Field(&FiltroInterno::limite, 10))))
+        .WillOnce(Return(std::vector<VideoMetadata>{videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Procesando)}));
+    auto res = cliente->Get("/interno/videos?estado=procesando&latido_antes=300&limite=10", interno());
+    ASSERT_EQ(res->status, 200);
+    EXPECT_EQ(cuerpo(res)["videos"].size(), 1u);
+    EXPECT_TRUE(cuerpo(res)["videos"][0].contains("nodo_procesando"));
+    EXPECT_EQ(cliente->Get("/interno/videos?pagina=x", interno())->status, 400);
+}
+
+TEST_F(ControladorMetadataTest, PatchConNodos) {
+    ON_CALL(repositorio, obtenerPorId(kId)).WillByDefault(Return(videoDePrueba(1, Visibilidad::Publico, EstadoVideo::Listo)));
+    EXPECT_CALL(repositorio, agregarNodo(kId, "B")).WillOnce(Return(true));
+    auto res = cliente->Patch("/videos/" + kId, interno(), R"({"agregar_nodo":"B"})", "application/json");
+    EXPECT_EQ(res->status, 200);
+    EXPECT_TRUE(cuerpo(res).contains("nodos"));
+}

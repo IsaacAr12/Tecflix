@@ -34,7 +34,7 @@ x-haproxy: &haproxy
     MAXCONN_API: "16"
     ORIGEN_APP_WEB: http://localhost:5173
     AFINIDAD_VIDEO: "${AFINIDAD_VIDEO:-1}"
-    MODO_ACTIVO_PASIVO: "${MODO_ACTIVO_PASIVO:-1}"
+    MODO_ACTIVO_PASIVO: "${MODO_ACTIVO_PASIVO:-0}"
   volumes:
     - ./haproxy:/usr/local/etc/haproxy:ro
 

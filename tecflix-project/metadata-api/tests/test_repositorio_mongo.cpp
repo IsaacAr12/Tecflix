@@ -212,3 +212,59 @@ TEST_F(RepositorioMongoTest, ServicioSobreMongo) {
     EXPECT_EQ(servicio.obtener(video.id, 9).titulo, "t");
     EXPECT_THROW(servicio.obtener(video.id, 8), ErrorApi);  // privado y en proceso
 }
+
+// ---------------------------------------------------------------- V2.0 (SPEC 18)
+
+TEST(RepositorioMongoSinServidor, OperacionesV2ConIdInvalidoNoConsultan) {
+    instanciaMongo();
+    RepositorioMongo repositorio("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=100", "x");
+    EXPECT_FALSE(repositorio.agregarNodo("no-es-un-oid", "A"));
+    EXPECT_FALSE(repositorio.quitarNodo("no-es-un-oid", "A"));
+    EXPECT_FALSE(repositorio.registrarLatido("no-es-un-oid", "A"));
+    EXPECT_FALSE(repositorio.marcarInterrumpido("no-es-un-oid", 1, "x"));
+    EXPECT_THROW(repositorio.listarInternos(FiltroInterno{}), ErrorApi);
+}
+
+TEST_F(RepositorioMongoTest, NodosLatidosEInterrumpidos) {
+    const int64_t ahora = ahoraEnMilisegundos();
+    VideoMetadata listo = nuevo(1, "listo", Visibilidad::Publico, EstadoVideo::Listo, ahora);
+    VideoMetadata reciente = nuevo(1, "reciente", Visibilidad::Privado, EstadoVideo::Procesando, ahora);
+    VideoMetadata viejo = nuevo(1, "viejo", Visibilidad::Privado, EstadoVideo::Procesando, ahora - 600000);
+
+    // nodos con $addToSet / $pull.
+    EXPECT_TRUE(repositorio->agregarNodo(listo.id, "A"));
+    EXPECT_TRUE(repositorio->agregarNodo(listo.id, "A"));
+    EXPECT_EQ(repositorio->obtenerPorId(listo.id)->nodos, (std::vector<std::string>{"A"}));
+    FiltroInterno faltaB;
+    faltaB.estado = "listo";
+    faltaB.faltaNodo = "B";
+    EXPECT_EQ(repositorio->listarInternos(faltaB).size(), 1u);
+    EXPECT_TRUE(repositorio->agregarNodo(listo.id, "B"));
+    EXPECT_TRUE(repositorio->listarInternos(faltaB).empty());
+    EXPECT_TRUE(repositorio->quitarNodo(listo.id, "A"));
+    EXPECT_EQ(repositorio->obtenerPorId(listo.id)->nodos, (std::vector<std::string>{"B"}));
+
+    // Latido: solo mientras procesa, con la hora del servidor.
+    EXPECT_FALSE(repositorio->registrarLatido(listo.id, "A"));
+    EXPECT_TRUE(repositorio->registrarLatido(reciente.id, "B"));
+    EXPECT_EQ(repositorio->obtenerPorId(reciente.id)->nodoProcesando, "B");
+
+    // Interrumpidos: el de latido viejo (10 min) sí; el reciente no. Una segunda vez, ya no.
+    FiltroInterno viejos;
+    viejos.estado = "procesando";
+    viejos.latidoAntesSeg = 300;
+    const auto encontrados = repositorio->listarInternos(viejos);
+    ASSERT_EQ(encontrados.size(), 1u);
+    EXPECT_EQ(encontrados[0].id, viejo.id);
+    EXPECT_FALSE(repositorio->marcarInterrumpido(reciente.id, 300, "x"));
+    EXPECT_TRUE(repositorio->marcarInterrumpido(viejo.id, 300, "se detuvo"));
+    EXPECT_FALSE(repositorio->marcarInterrumpido(viejo.id, 300, "se detuvo"));
+    const auto marcado = repositorio->obtenerPorId(viejo.id);
+    EXPECT_EQ(marcado->estado, EstadoVideo::Error);
+    EXPECT_EQ(marcado->mensajeError, "se detuvo");
+
+    FiltroInterno pagina;
+    pagina.limite = 2;
+    pagina.pagina = 2;
+    EXPECT_EQ(repositorio->listarInternos(pagina).size(), 1u);
+}

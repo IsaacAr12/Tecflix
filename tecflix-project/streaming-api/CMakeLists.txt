@@ -18,6 +18,9 @@ add_library(streaming_core STATIC
     src/cache_autorizacion.cpp
     src/servicio_streaming.cpp
     src/controlador_streaming.cpp
+    src/cliente_par_streaming.cpp
+    src/replicador_paquetes.cpp
+    src/reconciliador.cpp
 )
 target_include_directories(streaming_core PUBLIC include)
 target_link_libraries(streaming_core PUBLIC tecflix_common)
@@ -37,6 +40,8 @@ if(TECFLIX_PRUEBAS)
         tests/test_cache_autorizacion.cpp
         tests/test_servicio_streaming.cpp
         tests/test_controlador_streaming.cpp
+        tests/test_replicacion_paquetes.cpp
+        tests/test_reconciliador.cpp
         ${TECFLIX_PRUEBAS_COMMON}
     )
     target_include_directories(streaming_tests PRIVATE tests ${TECFLIX_DIR_PRUEBAS_COMMON})

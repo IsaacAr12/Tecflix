@@ -9,6 +9,7 @@
 #include <fstream>
 
 #include "cliente_metadata.hpp"
+#include "cliente_par_streaming.hpp"
 #include "cliente_usuarios.hpp"
 #include "transcodificador.hpp"
 
@@ -20,6 +21,8 @@ public:
     MOCK_METHOD(InfoCuota, obtenerCuota, (uint32_t usuarioId), (override));
     MOCK_METHOD(std::string, obtenerNombre, (uint32_t usuarioId), (override));
     MOCK_METHOD(void, registrarUso, (uint32_t usuarioId, int64_t deltaBytes), (override));
+    MOCK_METHOD(void, registrarUsoConId, (uint32_t usuarioId, int64_t deltaBytes, const std::string& idOperacion),
+                (override));
 };
 
 class MockClienteMetadata : public IClienteMetadata {
@@ -27,6 +30,21 @@ public:
     MOCK_METHOD(std::string, crear, (const nlohmann::json& datos), (override));
     MOCK_METHOD(std::optional<InfoVideo>, obtener, (const std::string& id, uint32_t usuarioId), (override));
     MOCK_METHOD(void, actualizarProcesamiento, (const std::string& id, const nlohmann::json& cambios), (override));
+    MOCK_METHOD(void, eliminar, (const std::string& id), (override));
+    MOCK_METHOD(std::optional<InfoVideo>, obtenerInterno, (const std::string& id), (override));
+    MOCK_METHOD(std::vector<InfoVideo>, listarInternos,
+                (const std::string& estado, const std::string& faltaNodo, int64_t latidoAntesSeg, int pagina), (override));
+    MOCK_METHOD(bool, marcarInterrumpido, (const std::string& id, const std::string& mensaje, int64_t antiguedadSeg),
+                (override));
+};
+
+class MockClienteParStreaming : public IClienteParStreaming {
+public:
+    MOCK_METHOD(void, avisarReplicar, (const std::string& id), (override));
+    MOCK_METHOD(std::optional<std::vector<ArchivoPaquete>>, listarPaquete, (const std::string& id), (override));
+    MOCK_METHOD(bool, descargar, (const std::string& id, const std::string& nombre, const std::filesystem::path& destino),
+                (override));
+    MOCK_METHOD(std::optional<std::string>, leer, (const std::string& id, const std::string& nombre), (override));
     MOCK_METHOD(void, eliminar, (const std::string& id), (override));
 };
 

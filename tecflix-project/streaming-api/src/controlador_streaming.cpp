@@ -133,6 +133,50 @@ void ControladorStreaming::registrarRutas(httplib::Server& servidor) {
         servicio_.eliminar(req.matches[1], http::usuarioSolicitante(req));
         res.status = 204;
     });
+
+    if (replicador_ != nullptr) registrarRutasInternas(servidor);
+}
+
+void ControladorStreaming::configurarInternos(std::string tokenInterno, ReplicadorPaquetes* replicador) {
+    tokenInterno_ = std::move(tokenInterno);
+    replicador_ = replicador;
+}
+
+void ControladorStreaming::registrarRutasInternas(httplib::Server& servidor) {
+    servidor.Post(R"(/interno/videos/([^/]+)/replicar)", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        const std::string id = req.matches[1];
+        if (!GestorAlmacenamiento::idValido(id)) throw ErrorApi(TipoError::NoEncontrado, "El video no existe");
+        replicador_->encolar(id);
+        http::responderJson(res, 202, {{"id_video", id}});
+    });
+
+    servidor.Get(R"(/interno/videos/([^/]+)/paquete)", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        const std::string id = req.matches[1];
+        if (!servicio_.almacenamiento().paqueteCompleto(id)) {
+            throw ErrorApi(TipoError::NoEncontrado, "Este nodo no tiene el paquete completo");
+        }
+        nlohmann::json archivos = nlohmann::json::array();
+        for (const ArchivoPaquete& archivo : servicio_.almacenamiento().archivosPaquete(id)) {
+            archivos.push_back({{"nombre", archivo.nombre}, {"bytes", archivo.bytes}});
+        }
+        http::responderJson(res, 200, {{"archivos", archivos}});
+    });
+
+    servidor.Get(R"(/interno/videos/([^/]+)/archivos/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        const std::string nombre = req.matches[2];
+        const std::filesystem::path ruta = servicio_.almacenamiento().rutaArchivo(req.matches[1], nombre);
+        if (!std::filesystem::is_regular_file(ruta)) throw ErrorApi(TipoError::NoEncontrado, "Archivo no encontrado");
+        res.set_file_content(ruta.string(), tipoContenido(nombre));
+    });
+
+    servidor.Delete(R"(/interno/videos/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        servicio_.almacenamiento().eliminarVideo(req.matches[1]);
+        res.status = 204;
+    });
 }
 
 void ControladorStreaming::subir(const httplib::Request& req, httplib::Response& res,
@@ -156,13 +200,20 @@ void ControladorStreaming::subir(const httplib::Request& req, httplib::Response&
 
 void ControladorStreaming::servirArchivo(const httplib::Request& req, httplib::Response& res) {
     const std::string nombre = req.matches[2];
-    const std::filesystem::path ruta =
-        servicio_.archivoParaReproducir(req.matches[1], nombre, http::usuarioSolicitante(req));
-    res.set_file_content(ruta.string(), tipoContenido(nombre));
+    const ArchivoReproduccion archivo = servicio_.reproducir(req.matches[1], nombre, http::usuarioSolicitante(req));
+    uint64_t tamano = 0;
+    if (archivo.contenidoDelPar) {
+        // SPEC 19.2: leído del par (httplib aplica Range sobre el cuerpo igual que con un archivo).
+        res.set_content(*archivo.contenidoDelPar, tipoContenido(nombre));
+        tamano = archivo.contenidoDelPar->size();
+    } else {
+        res.set_file_content(archivo.ruta.string(), tipoContenido(nombre));
+        tamano = std::filesystem::file_size(archivo.ruta);
+    }
     // Un paquete DASH publicado no cambia; "private" porque el acceso depende del usuario.
     res.set_header("Cache-Control", "private, max-age=3600");
     if (nombre != "manifest.mpd") segmentosServidos_.sumar();
-    bytesServidos_.sumar(bytesEnviados(req, std::filesystem::file_size(ruta)));
+    bytesServidos_.sumar(bytesEnviados(req, tamano));
 }
 
 }  // namespace tecflix::streaming

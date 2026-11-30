@@ -38,7 +38,18 @@ public:
     VideoMetadata actualizarDescriptivos(const std::string& id, uint32_t solicitanteId, const nlohmann::json& cambios);
 
     // PATCH /videos/{id} (interno). Lo usa el API de streaming al terminar de transcodificar.
+    // V2.0 (SPEC 18) acepta además:
+    //   agregar_nodo / quitar_nodo   nodos que tienen el paquete DASH completo
+    //   latido: true + nodo_procesando   señal de vida de la transcodificación (409 si ya no procesa)
+    //   solo_si_latido_antes_seg     con estado "error": procesando -> error solo si el último
+    //                                latido es más viejo (reconciliación, 19.4). 409 si no se cumple.
     VideoMetadata actualizarProcesamiento(const std::string& id, const nlohmann::json& cambios);
+
+    // GET /videos/{id} desde otro API: sin regla de visibilidad.
+    VideoMetadata obtenerInterno(const std::string& id);
+
+    // GET /interno/videos (SPEC 18).
+    std::vector<VideoMetadata> listarInternos(const FiltroInterno& filtro);
 
     // DELETE /videos/{id} (interno).
     void eliminar(const std::string& id);
@@ -47,6 +58,7 @@ public:
 
 private:
     static void validarDescriptivos(const VideoMetadata& video);
+    VideoMetadata cambiarEstado(const std::string& id, const nlohmann::json& cambios);
 
     IRepositorioMetadata& repositorio_;
 };

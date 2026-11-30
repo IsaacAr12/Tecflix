@@ -72,6 +72,16 @@ public:
     std::optional<InfoVideo> obtener(const std::string& id, uint32_t usuarioId) override;
     void actualizarProcesamiento(const std::string& id, const nlohmann::json& cambios) override;
     void eliminar(const std::string& id) override;
+    // V2.0: las consultas internas no pasan por la caché (la reconciliación necesita el dato actual).
+    std::optional<InfoVideo> obtenerInterno(const std::string& id) override { return interno_.obtenerInterno(id); }
+    std::vector<InfoVideo> listarInternos(const std::string& estado, const std::string& faltaNodo,
+                                          int64_t latidoAntesSeg, int pagina) override {
+        return interno_.listarInternos(estado, faltaNodo, latidoAntesSeg, pagina);
+    }
+    bool marcarInterrumpido(const std::string& id, const std::string& mensaje, int64_t antiguedadSeg) override {
+        cache_.invalidarVideo(id);
+        return interno_.marcarInterrumpido(id, mensaje, antiguedadSeg);
+    }
 
 private:
     IClienteMetadata& interno_;

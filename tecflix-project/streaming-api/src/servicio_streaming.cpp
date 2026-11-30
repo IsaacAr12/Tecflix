@@ -114,6 +114,7 @@ std::string ServicioStreaming::completarSubida(uint32_t usuarioId, SubidaEnCurso
         if (datos.tema) registro["tema"] = *datos.tema;
         if (datos.etiquetas) registro["etiquetas"] = *datos.etiquetas;
         if (datos.visibilidad) registro["visibilidad"] = *datos.visibilidad;
+        if (!nodo_.empty()) registro["nodo_procesando"] = nodo_;  // SPEC 18
         id = metadata_.crear(registro);
     } catch (...) {
         liberarCuota(usuarioId, bytes, "no se pudo crear la metadata");
@@ -136,6 +137,10 @@ std::string ServicioStreaming::completarSubida(uint32_t usuarioId, SubidaEnCurso
 
     // Paso 6: la transcodificación sigue en otro hilo, como hija del span de esta subida.
     const api_trace::SpanContext padre = Telemetria::contextoActual();
+    {
+        const std::lock_guard<std::mutex> candado(mutexEnCurso_);
+        enCurso_.insert(id);
+    }
     enCola_.sumar(1);
     pool_.encolar([this, id, usuarioId, bytes, original, padre] { transcodificar(id, usuarioId, bytes, original, padre); });
     return id;
@@ -155,10 +160,20 @@ void ServicioStreaming::transcodificar(const std::string& id, uint32_t autorId, 
         std::error_code ignorado;
         fs::remove(original, ignorado);
         try {
-            metadata_.actualizarProcesamiento(id, {{"estado", "listo"},
-                                                   {"duracion_seg", resultado.duracionSeg},
-                                                   {"ruta_manifest", "videos/" + id + "/manifest.mpd"},
-                                                   {"tamano_bytes", almacenamiento_.tamanoCarpeta(id)}});
+            nlohmann::json listo = {{"estado", "listo"},
+                                    {"duracion_seg", resultado.duracionSeg},
+                                    {"ruta_manifest", "videos/" + id + "/manifest.mpd"},
+                                    {"tamano_bytes", almacenamiento_.tamanoCarpeta(id)}};
+            if (!nodo_.empty()) listo["agregar_nodo"] = nodo_;  // SPEC 19.1, paso 1
+            metadata_.actualizarProcesamiento(id, listo);
+            // Paso 2: el par copia el paquete; si el aviso se pierde, lo recupera la reconciliación.
+            if (par_ != nullptr) {
+                try {
+                    par_->avisarReplicar(id);
+                } catch (const std::exception& e) {
+                    std::cerr << "[streaming-api] No se pudo avisar al par del video " << id << ": " << e.what() << "\n";
+                }
+            }
         } catch (const std::exception& e) {
             registrarCompensacionFallida("no se pudo marcar como listo el video " + id + ": " + e.what());
             span->SetStatus(api_trace::StatusCode::kError, e.what());
@@ -183,10 +198,31 @@ void ServicioStreaming::transcodificar(const std::string& id, uint32_t autorId, 
     duracionTranscodificacion_.registrar(
         std::chrono::duration<double>(std::chrono::steady_clock::now() - inicio).count());
     enCola_.sumar(-1);
+    terminarEnCurso(id);
     span->End();
 }
 
-fs::path ServicioStreaming::archivoParaReproducir(const std::string& id, const std::string& nombre,
+void ServicioStreaming::terminarEnCurso(const std::string& id) {
+    const std::lock_guard<std::mutex> candado(mutexEnCurso_);
+    enCurso_.erase(id);
+}
+
+void ServicioStreaming::configurarRedundancia(std::string nodo, IClienteParStreaming* par) {
+    nodo_ = std::move(nodo);
+    par_ = par;
+}
+
+std::vector<std::string> ServicioStreaming::transcodificacionesEnCurso() const {
+    const std::lock_guard<std::mutex> candado(mutexEnCurso_);
+    return {enCurso_.begin(), enCurso_.end()};
+}
+
+bool ServicioStreaming::estaTranscodificando(const std::string& id) const {
+    const std::lock_guard<std::mutex> candado(mutexEnCurso_);
+    return enCurso_.count(id) > 0;
+}
+
+fs::path ServicioStreaming::verificarReproduccion(const std::string& id, const std::string& nombre,
                                                   uint32_t usuarioId) {
     const fs::path ruta = almacenamiento_.rutaArchivo(id, nombre);  // valida id y nombre
     const std::optional<InfoVideo> video = metadata_.obtener(id, usuarioId);
@@ -194,8 +230,28 @@ fs::path ServicioStreaming::archivoParaReproducir(const std::string& id, const s
     if (video->estado != "listo") {
         throw ErrorApi(TipoError::Conflicto, "El video todavía no está listo para reproducirse");
     }
+    return ruta;
+}
+
+fs::path ServicioStreaming::archivoParaReproducir(const std::string& id, const std::string& nombre,
+                                                  uint32_t usuarioId) {
+    const fs::path ruta = verificarReproduccion(id, nombre, usuarioId);
     if (!fs::is_regular_file(ruta)) throw ErrorApi(TipoError::NoEncontrado, "Archivo no encontrado");
     return ruta;
+}
+
+ArchivoReproduccion ServicioStreaming::reproducir(const std::string& id, const std::string& nombre, uint32_t usuarioId) {
+    const fs::path ruta = verificarReproduccion(id, nombre, usuarioId);
+    if (fs::is_regular_file(ruta)) return {ruta, std::nullopt};
+    // El paquete completo de este nodo no tiene ese archivo: no existe en ningún lado.
+    if (par_ == nullptr || almacenamiento_.paqueteCompleto(id)) {
+        throw ErrorApi(TipoError::NoEncontrado, "Archivo no encontrado");
+    }
+    // SPEC 19.2: el video está listo pero la copia a este nodo todavía no terminó.
+    std::optional<std::string> contenido = par_->leer(id, nombre);
+    if (!contenido) throw ErrorApi(TipoError::ServicioNoDisponible, "El video todavía no está disponible en este servidor");
+    lecturasDesdePar_.sumar();
+    return {ruta, std::move(contenido)};
 }
 
 void ServicioStreaming::eliminar(const std::string& id, uint32_t usuarioId) {
@@ -213,6 +269,14 @@ void ServicioStreaming::eliminar(const std::string& id, uint32_t usuarioId) {
         almacenamiento_.eliminarVideo(id);
     } catch (const std::exception& e) {
         registrarCompensacionFallida("no se pudieron borrar los archivos de " + id + ": " + e.what());
+    }
+    // SPEC 19.3: también en el par. Si no responde, su reconciliación borra la carpeta huérfana.
+    if (par_ != nullptr) {
+        try {
+            par_->eliminar(id);
+        } catch (const std::exception& e) {
+            std::cerr << "[streaming-api] No se pudo borrar el video " << id << " en el par: " << e.what() << "\n";
+        }
     }
     // Si el video terminó en "error", su cuota ya se liberó cuando falló la transcodificación.
     if (video->estado == "listo") liberarCuota(usuarioId, video->tamanoOriginalBytes, "eliminación del video");
