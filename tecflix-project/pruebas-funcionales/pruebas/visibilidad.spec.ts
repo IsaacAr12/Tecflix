@@ -12,10 +12,10 @@ test("privado y público", async ({ browser, request }) => {
   const paginaOtro = await contextoOtro.newPage();
 
   await sesionDirecta(paginaAutor, autor);
-  const titulo = `Privado ${nombreNuevo()}`;
+  const titulo = `Visibilidad ${nombreNuevo()}`;
   await subirPorLaWeb(paginaAutor, { titulo, visibilidad: "Privado" });
   await esperarListo(paginaAutor, titulo);
-  await expect(tarjeta(paginaAutor, titulo).getByText("Privado")).toBeVisible();
+  await expect(tarjeta(paginaAutor, titulo).locator(".meta").filter({ hasText: "Privado" })).toBeVisible();
   await tarjeta(paginaAutor, titulo).getByRole("link", { name: titulo }).click();
   const ruta = new URL(paginaAutor.url()).pathname;
 
