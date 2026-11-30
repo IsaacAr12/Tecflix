@@ -776,7 +776,8 @@ Los clientes conocen **los dos** HAProxy y cambian de uno a otro si el que usan 
 
 **Por qué no una IP virtual (keepalived/VRRP):** necesita que las máquinas compartan la red de capa 2 y red de host en Docker, lo que no funciona en Docker Desktop (Windows/Mac). El failover en el cliente funciona en cualquier sistema operativo y es fácil de demostrar. Se documenta como alternativa en el paper.
 
-### 15.4 Modo Activo/Pasivo (temporal, durante la integración)
+### 15.4 Modo Activo/Pasivo (temporal, durante la integración; ya no se usa)
+> Las secciones 17 y 19 ya están integradas: `MODO_ACTIVO_PASIVO=0` es el valor normal en `nodo-*.env` y en `dos-nodos-local`. El modo queda solo para diagnosticar.
 Mientras no estén integradas la replicación de Usuarios (17) y la de paquetes de Streaming (19), cada nodo tendría datos distintos para esos dos APIs (un usuario registrado en A no existiría en B). Para que el sistema siga siendo correcto durante esa etapa, `MODO_ACTIVO_PASIVO=1` hace que HAProxy envíe todo el tráfico de Usuarios y de Streaming a la instancia de A, con la de B marcada `backup`. Metadata, MongoDB, HAProxy y el failover en los clientes ya funcionan en activo/activo. Cuando las secciones 17 y 19 estén integradas, se pone `MODO_ACTIVO_PASIVO=0` y se usa la configuración de 15.2.
 
 ## 16. MongoDB: Replica Set
@@ -850,7 +851,7 @@ Una instancia se resincroniza **siempre** que arranca, cuando deja de ser primar
 1. La instancia se pone en rol `replica` y responde lecturas con lo que tiene. (Opción conservadora, configurable: no pasar el check de `/salud` hasta terminar.)
 2. Pide `GET /interno/instantanea` al primario (vía `URL_PAR_USUARIOS`). El primario, con el mutex de `ServicioUsuarios` tomado, responde un flujo con `epoca`, `secuencia`, la tabla de operaciones recientes (17.6) y el contenido de `usuarios.dat`. No envía `indice.idx`: cada nodo construye su propio índice.
 3. La réplica escribe todo en `usuarios.dat.nuevo`, lo renombra sobre `usuarios.dat` (operación atómica del sistema de archivos), borra `indice.idx` y reabre `RepositorioArchivo`. La recuperación de la sección 11.7 reconstruye el índice insertando cada registro.
-4. Desde que el primario empieza a enviar la instantánea, encola las replicaciones nuevas para esa réplica y se las envía al terminar, en orden. Cuando la réplica confirma la última, el primario la vuelve a agregar a `al_dia`.
+4. Desde que el primario empieza a enviar la instantánea, guarda las replicaciones nuevas en una **bitácora** (las últimas 10 000 del mandato actual). La réplica, después de aplicar la instantánea, llama `POST /interno/instantanea/confirmar` con `{"nodo", "secuencia"}`; el primario, con su mutex tomado, le envía en orden las replicaciones posteriores a esa secuencia y la vuelve a agregar a `al_dia`. Si la bitácora ya no las tiene todas, responde `409` y la réplica pide otra instantánea. Una replicación repetida (misma época y secuencia ya aplicada) se acepta sin aplicarla de nuevo.
 5. Si no hay primario (por ejemplo, arranque en frío de las dos máquinas), la instancia que está en `al_dia` toma el liderazgo con sus archivos; la otra espera y se resincroniza con ella.
 
 Tamaño: 176 bytes por usuario; 10 000 usuarios son 1,7 MB. Una instantánea completa es más simple y más fácil de probar que enviar solo las diferencias, y a esta escala tarda menos de un segundo.
@@ -876,7 +877,8 @@ Tamaño: 176 bytes por usuario; 10 000 usuarios son 1,7 MB. Una instantánea com
 |---|---|---|
 | `GET` | `/salud/escritura` | `200` si es primario con *lease* vigente; `503` si no. Solo para HAProxy, sin autenticación, sin datos |
 | `POST` | `/interno/replicacion` | Sección 17.3. `X-Token-Interno` |
-| `GET` | `/interno/instantanea` | Sección 17.4. `X-Token-Interno`. Solo responde el primario |
+| `GET` | `/interno/instantanea` | Sección 17.4. `X-Token-Interno`. Solo responde el primario: `{"epoca", "secuencia", "operaciones", "datos"}` con `usuarios.dat` en base64 |
+| `POST` | `/interno/instantanea/confirmar` | Sección 17.4, paso 4. `X-Token-Interno`. `{"nodo", "secuencia"}` → `204` |
 
 ### 17.8 Diseño de Clases (`tecflix::usuarios`)
 - `IAlmacenLiderazgo` / `AlmacenLiderazgoMongo`: lee y renueva el documento de 17.2. Es la única clase de Usuarios que conoce MongoDB (`mongocxx`).
@@ -908,7 +910,7 @@ Ninguno de estos campos se devuelve en el listado público ni se puede cambiar c
 | `PATCH` | `/videos/{id}` | interno | Acepta además `agregar_nodo`, `quitar_nodo`, `nodo_procesando` y `latido: true` |
 | `GET` | `/interno/videos?estado=&falta_nodo=&latido_antes=&pagina=&limite=` | interno | Listado para la reconciliación de Streaming (19.4). Sin filtro de visibilidad |
 
-**Transición nueva:** `procesando → error` también la puede hacer la reconciliación, con un `PATCH` condicional (`estado = "procesando"` **y** `latido_procesamiento < límite`). Si otra instancia ya lo hizo, responde `409` y la segunda no hace nada; así nunca se libera la cuota dos veces.
+**Transición nueva:** `procesando → error` también la puede hacer la reconciliación, con un `PATCH` condicional (`estado = "procesando"` **y** `latido_procesamiento < límite`): `{"estado": "error", "mensaje_error": "...", "solo_si_latido_antes_seg": 300}`. El límite se calcula con la hora del servidor de MongoDB (`$$NOW`); un documento sin latido usa `fecha_carga`. Al crearse, el video recibe `latido_procesamiento = fecha_carga` y el `nodo_procesando` que envía Streaming. `GET /videos/{id}` con `X-Token-Interno` y sin `X-Usuario-Id` es la consulta interna (sin visibilidad, con `nodos`); el `PATCH` interno responde también con los campos internos. Si otra instancia ya lo hizo, responde `409` y la segunda no hace nada; así nunca se libera la cuota dos veces.
 
 ## 19. API de Streaming en la V2.0
 
@@ -931,7 +933,8 @@ Las instancias de Streaming no comparten disco. Cada máquina tiene su propio `D
 ### 19.2 Reproducción en un Nodo sin el Video
 Puede pasar en los segundos entre el paso 1 y el 4 de 19.1. Si la verificación de la sección 6.7 dice que el video está `listo` pero la carpeta no existe en el disco local:
 - si el par está en `nodos`, el nodo pide el archivo al par (`GET /interno/videos/{id}/archivos/{nombre}`) y lo sirve en flujo (*proxy* de lectura). No lo guarda: la copia completa la hace 19.1;
-- si no, responde `503` (`SERVICIO_NO_DISPONIBLE`) y el reproductor reintenta (con la otra URL, 15.3).
+- si no, responde `502` (`SERVICIO_NO_DISPONIBLE`, el código de la tabla 6.4) y el reproductor reintenta (con la otra URL, 15.3).
+- Si este nodo ya tiene el paquete completo y el archivo no está, el archivo no existe: `404`.
 
 ### 19.3 Eliminación (cambia la sección 6.8)
 Igual que en la V1.0, y además, después de borrar su carpeta, el nodo envía `DELETE /interno/videos/{id}` al par para que borre la suya. Si el par no responde, no es un error: la reconciliación del par borra después las carpetas que ya no existen en Metadata (19.4). Como el registro de Metadata se borra primero, el video deja de ser visible en los dos nodos de inmediato.
@@ -1097,9 +1100,9 @@ Se mantiene `.github/workflows/ci.yml` con un *job* por componente. La V2.0 agre
 |---|---|
 | `user-api` (cambia) | Instala `libmongoc-dev` y levanta `mongo:7` como servicio (para `AlmacenLiderazgoMongo`). Sigue exigiendo 90 % de cobertura, ahora incluyendo las clases de la sección 17 |
 | `metadata-api`, `streaming-api`, `web-app` | Igual que la V1.0, con las clases nuevas dentro de la cobertura |
-| `imagenes` | `needs` los cuatro anteriores. Construye las imágenes Docker **a partir de los ejecutables que acaban de pasar las pruebas** (`Dockerfile.release`: imagen de ejecución mínima + el binario descargado del *artifact*) y las publica en `ghcr.io/isaacar12/tecflix-<componente>` con la etiqueta del commit y, en `main`, `latest` |
-| `funcionales` | `needs: imagenes`. Levanta `despliegue/dos-nodos-local.compose.yml` (sección 25.1) y ejecuta Playwright. Publica el reporte HTML y los *traces* de Playwright como *artifact* |
-| `carga-humo` | `needs: imagenes`. Ejecuta cada script de k6 con 5 VUs durante 30 s. **No** mide rendimiento (el runner de GitHub no es representativo); solo verifica que los scripts siguen funcionando |
+| `funcionales` | `needs` los cuatro anteriores. `despliegue/ci-levantar.sh` construye las imágenes **a partir de los ejecutables que acaban de pasar las pruebas** (`Dockerfile.release`: imagen de ejecución mínima + el binario descargado del *artifact*), levanta `despliegue/dos-nodos-local.compose.yml` (sección 25.1) con ellas y espera a que haya primario de Usuarios. Ejecuta Playwright (con Google Chrome, que trae H.264) incluida la prueba de failover. Publica el reporte HTML y los *traces* como *artifact* |
+| `carga-humo` | Igual que `funcionales`, pero ejecuta cada script de k6 con 5 VUs durante 30 s. **No** mide rendimiento (el runner de GitHub no es representativo); solo verifica que los scripts siguen funcionando |
+| `imagenes` | `needs: [funcionales, carga-humo]`, solo en `push`. Construye las mismas imágenes y las publica en `ghcr.io/<dueño>/tecflix-<componente>` con la etiqueta del commit y, en `main` y `v2`, `latest` (con un tag, también el nombre del tag) |
 | `release` | Solo con tags `v2.*`. Crea un *GitHub Release* con los ejecutables (`.tar.gz` por API), `despliegue/` completo y la versión de las imágenes. Es lo que se descarga en la revisión |
 
 **Ejecución en la revisión:** en A, B y C se descarga `despliegue/` del Release, se completa `nodo-a.env`, `nodo-b.env` o `web.env` y se ejecuta `docker compose -f nodo.compose.yml --env-file nodo-a.env up -d`. Las imágenes vienen de GHCR, así que no se compila nada en la revisión y lo que corre es exactamente lo que pasó el CI.

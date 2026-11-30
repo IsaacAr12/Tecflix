@@ -66,8 +66,16 @@ npm ci && npm run lint && npm run build && npm run test:cobertura
 - [`docs/apis-metadata-streaming.md`](tecflix-project/docs/apis-metadata-streaming.md): APIs de Metadata y Streaming
 - [`docs/dashboard.md`](tecflix-project/docs/dashboard.md): métricas, consultas y cómo leerlas
 - [`web-app/README.md`](tecflix-project/web-app/README.md): aplicación web
+- [`docs/redundancia.md`](tecflix-project/docs/redundancia.md): V2.0, cómo se eliminó cada punto único de falla y cómo demostrarlo
+- [`despliegue/README.md`](tecflix-project/despliegue/README.md): V2.0 en tres máquinas (A, B y C)
+- [`pruebas-carga/README.md`](tecflix-project/pruebas-carga/README.md): pruebas de carga con k6 (V1, C1, C2 y failover)
+- [`pruebas-funcionales/README.md`](tecflix-project/pruebas-funcionales/README.md): pruebas funcionales con Playwright
+- [`docs/rendimiento/`](tecflix-project/docs/rendimiento/): datos de las mediciones (el análisis va en el paper)
 
 ## Versiones
 
 - **V1.0**: todo en una sola máquina con `docker compose`.
 - **V2.0**: redundancia (dos máquinas), optimizaciones, pruebas de carga y pruebas funcionales.
+  En la integración continua, además de las pruebas unitarias, se levantan los dos nodos con los
+  ejecutables probados y se corren Playwright y el humo de k6; con un tag `v2.*` se publica un
+  Release con los ejecutables y `despliegue/`.
