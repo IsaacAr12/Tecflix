@@ -17,7 +17,10 @@ enum class TipoError {
     CuotaExcedida,          // 413
     ArchivoDemasiadoGrande, // 413
     ErrorInterno,           // 500
-    ServicioNoDisponible    // 502
+    ServicioNoDisponible,   // 502
+    // V2.0 (SPEC 14.4)
+    NoEsPrimario,           // 503: escritura en la instancia de Usuarios que no es primaria; no se aplicó nada
+    EpocaObsoleta           // 409: (interno) replicación de un primario con una época vieja (SPEC 17.3)
 };
 
 class ErrorApi : public std::runtime_error {

@@ -13,6 +13,8 @@ int codigoHttp(TipoError tipo) noexcept {
         case TipoError::ArchivoDemasiadoGrande: return 413;
         case TipoError::ErrorInterno:           return 500;
         case TipoError::ServicioNoDisponible:   return 502;
+        case TipoError::NoEsPrimario:           return 503;
+        case TipoError::EpocaObsoleta:          return 409;
     }
     return 500;
 }
@@ -28,6 +30,8 @@ const char* codigoError(TipoError tipo) noexcept {
         case TipoError::ArchivoDemasiadoGrande: return "ARCHIVO_DEMASIADO_GRANDE";
         case TipoError::ErrorInterno:           return "ERROR_INTERNO";
         case TipoError::ServicioNoDisponible:   return "SERVICIO_NO_DISPONIBLE";
+        case TipoError::NoEsPrimario:           return "NO_ES_PRIMARIO";
+        case TipoError::EpocaObsoleta:          return "EPOCA_OBSOLETA";
     }
     return "ERROR_INTERNO";
 }

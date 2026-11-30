@@ -28,8 +28,8 @@ int64_t leerDelta(const nlohmann::json& cuerpo) {
 
 }  // namespace
 
-ControladorUsuarios::ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno)
-    : servicio_(servicio), tokenInterno_(std::move(tokenInterno)) {}
+ControladorUsuarios::ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno, Replicador* replicador)
+    : servicio_(servicio), tokenInterno_(std::move(tokenInterno)), replicador_(replicador) {}
 
 uint32_t ControladorUsuarios::idDeLaRuta(const httplib::Request& req) {
     uint32_t id = 0;
@@ -63,7 +63,7 @@ void ControladorUsuarios::registrarRutas(httplib::Server& servidor) {
         const uint32_t id = idDeLaRuta(req);
         http::verificarTokenInterno(req, tokenInterno_);
         const int64_t delta = leerDelta(http::parsearObjetoJson(req.body));
-        http::responderJson(res, 200, servicio_.registrarUso(id, delta).cuotaAJson());
+        http::responderJson(res, 200, servicio_.registrarUso(id, delta, req.get_header_value("X-Id-Operacion")));
     });
 
     servidor.Get(R"(/usuarios/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
@@ -83,6 +83,50 @@ void ControladorUsuarios::registrarRutas(httplib::Server& servidor) {
         const uint32_t id = idDeLaRuta(req);
         const Solicitante solicitante = identificar(req);
         servicio_.eliminar(id, solicitante);
+        res.status = 204;
+    });
+
+    registrarRutasReplicacion(servidor);
+}
+
+void ControladorUsuarios::registrarRutasReplicacion(httplib::Server& servidor) {
+    // Solo para el health check de HAProxy (SPEC 15.2): sin autenticación y sin datos.
+    servidor.Get("/salud/escritura", [this](const httplib::Request&, httplib::Response& res) {
+        if (replicador_ != nullptr && !replicador_->puedeEscribir()) {
+            throw ErrorApi(TipoError::NoEsPrimario, "Esta instancia no es la primaria");
+        }
+        http::responderJson(res, 200, {{"rol", "primario"}});
+    });
+
+    servidor.Post("/interno/replicacion", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        if (replicador_ == nullptr) throw ErrorApi(TipoError::NoEncontrado, "La replicación no está activa");
+        switch (replicador_->aplicarReplicacion(http::parsearObjetoJson(req.body))) {
+            case ResultadoReplicacion::Aceptada:
+                http::responderJson(res, 200, {{"secuencia", replicador_->secuencia()}});
+                return;
+            case ResultadoReplicacion::EpocaObsoleta:
+                throw ErrorApi(TipoError::EpocaObsoleta, "La replicación viene de un primario con una época vieja");
+            default:
+                throw ErrorApi(TipoError::Conflicto, "La réplica necesita una instantánea");
+        }
+    });
+
+    servidor.Get("/interno/instantanea", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        if (replicador_ == nullptr) throw ErrorApi(TipoError::NoEncontrado, "La replicación no está activa");
+        http::responderJson(res, 200, replicador_->crearInstantanea());
+    });
+
+    servidor.Post("/interno/instantanea/confirmar", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        if (replicador_ == nullptr) throw ErrorApi(TipoError::NoEncontrado, "La replicación no está activa");
+        const nlohmann::json cuerpo = http::parsearObjetoJson(req.body);
+        if (!cuerpo.contains("nodo") || !cuerpo["nodo"].is_string() || !cuerpo.contains("secuencia") ||
+            !cuerpo["secuencia"].is_number_unsigned()) {
+            throw ErrorApi(TipoError::DatosInvalidos, "Se esperan 'nodo' (texto) y 'secuencia' (entero)");
+        }
+        replicador_->confirmarInstantanea(cuerpo["nodo"].get<std::string>(), cuerpo["secuencia"].get<uint64_t>());
         res.status = 204;
     });
 }

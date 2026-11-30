@@ -105,4 +105,68 @@ bool comprimirGzip(const std::string& datos, std::string& salida) {
     return resultado == Z_STREAM_END;
 }
 
+namespace {
+constexpr char kAlfabetoBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+int valorBase64(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+}  // namespace
+
+std::string codificarBase64(const std::string& datos) {
+    std::string salida;
+    salida.reserve((datos.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < datos.size(); i += 3) {
+        const uint32_t bloque = (static_cast<uint8_t>(datos[i]) << 16) | (static_cast<uint8_t>(datos[i + 1]) << 8) |
+                                static_cast<uint8_t>(datos[i + 2]);
+        salida.push_back(kAlfabetoBase64[(bloque >> 18) & 0x3F]);
+        salida.push_back(kAlfabetoBase64[(bloque >> 12) & 0x3F]);
+        salida.push_back(kAlfabetoBase64[(bloque >> 6) & 0x3F]);
+        salida.push_back(kAlfabetoBase64[bloque & 0x3F]);
+    }
+    const size_t resto = datos.size() - i;
+    if (resto > 0) {
+        uint32_t bloque = static_cast<uint8_t>(datos[i]) << 16;
+        if (resto == 2) bloque |= static_cast<uint8_t>(datos[i + 1]) << 8;
+        salida.push_back(kAlfabetoBase64[(bloque >> 18) & 0x3F]);
+        salida.push_back(kAlfabetoBase64[(bloque >> 12) & 0x3F]);
+        salida.push_back(resto == 2 ? kAlfabetoBase64[(bloque >> 6) & 0x3F] : '=');
+        salida.push_back('=');
+    }
+    return salida;
+}
+
+bool decodificarBase64(const std::string& texto, std::string& salida) {
+    salida.clear();
+    if (texto.size() % 4 != 0) return false;
+    salida.reserve(texto.size() / 4 * 3);
+    for (size_t i = 0; i < texto.size(); i += 4) {
+        const bool ultimo = i + 4 == texto.size();
+        int valores[4];
+        int relleno = 0;
+        for (int j = 0; j < 4; ++j) {
+            const char c = texto[i + j];
+            // El relleno solo puede estar al final: en las dos últimas posiciones del último bloque.
+            if (c == '=' && ultimo && j >= 2 && (j == 3 || texto[i + 3] == '=')) {
+                valores[j] = 0;
+                ++relleno;
+                continue;
+            }
+            valores[j] = valorBase64(c);
+            if (valores[j] < 0) return false;
+        }
+        const uint32_t bloque = (valores[0] << 18) | (valores[1] << 12) | (valores[2] << 6) | valores[3];
+        salida.push_back(static_cast<char>((bloque >> 16) & 0xFF));
+        if (relleno < 2) salida.push_back(static_cast<char>((bloque >> 8) & 0xFF));
+        if (relleno < 1) salida.push_back(static_cast<char>(bloque & 0xFF));
+    }
+    return true;
+}
+
 }  // namespace tecflix::http

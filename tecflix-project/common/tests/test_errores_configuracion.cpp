@@ -22,6 +22,8 @@ TEST(Errores, CodigosDelSpec) {
         {TipoError::ArchivoDemasiadoGrande, 413, "ARCHIVO_DEMASIADO_GRANDE"},
         {TipoError::ErrorInterno, 500, "ERROR_INTERNO"},
         {TipoError::ServicioNoDisponible, 502, "SERVICIO_NO_DISPONIBLE"},
+        {TipoError::NoEsPrimario, 503, "NO_ES_PRIMARIO"},
+        {TipoError::EpocaObsoleta, 409, "EPOCA_OBSOLETA"},
     };
     for (const auto& caso : casos) {
         ErrorApi error(caso.tipo, "mensaje");

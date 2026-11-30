@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <ostream>
 #include <string>
 
 #include "usuario.hpp"
@@ -32,6 +33,16 @@ public:
 
     // true si el almacenamiento responde (para GET /salud).
     virtual bool disponible() = 0;
+
+    // V2.0 (SPEC 17.3 y 17.4): replicación entre los dos nodos.
+    // Escribe el usuario tal como lo envió el primario (con su id, activo o eliminado): lo
+    // reemplaza si ya existe o lo agrega si es nuevo. No aplica reglas de negocio.
+    virtual void aplicarRegistro(const Usuario& usuario) = 0;
+    // Escribe el contenido completo de usuarios.dat (formato de 11.1), para una instantánea.
+    virtual void exportar(std::ostream& salida) = 0;
+    // Reemplaza todos los datos por los del archivo dado (mismo formato que usuarios.dat). El
+    // archivo se consume. Lanza ErrorAlmacenamiento si no es válido; en ese caso no cambia nada.
+    virtual void reemplazarCon(const std::string& rutaArchivo) = 0;
 };
 
 }  // namespace tecflix::usuarios

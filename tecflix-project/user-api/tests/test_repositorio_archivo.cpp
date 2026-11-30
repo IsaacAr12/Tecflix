@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -353,4 +354,92 @@ TEST(RepositorioArchivoTest, FuncionaConLaCacheDelArbolB) {
         ASSERT_TRUE(reabierto.obtenerPorId(id).has_value()) << id;
         EXPECT_EQ(reabierto.obtenerPorId(id)->nombreUsuario, "usuario" + std::to_string(id - 1));
     }
+}
+
+// ---------------------------------------------------------------- V2.0: réplica e instantáneas (SPEC 17)
+
+TEST(RepositorioArchivoTest, AplicarRegistroReemplazaOAgregaConElMismoId) {
+    CarpetaTemporal carpeta;
+    RepositorioArchivo repositorio(carpeta.ruta().string());
+    const Usuario ana = repositorio.crear(nuevoUsuario("ana"));
+
+    // Llega del primario un usuario nuevo con id 5 (la réplica nunca asigna ids).
+    Usuario remoto = nuevoUsuario("beto");
+    remoto.id = 5;
+    repositorio.aplicarRegistro(remoto);
+    EXPECT_EQ(repositorio.obtenerPorNombre("beto")->id, 5u);
+    EXPECT_EQ(repositorio.siguienteId(), 6u);
+
+    // Y un cambio de email y luego el borrado de ana.
+    Usuario cambiada = ana;
+    cambiada.email = "otro@correo.com";
+    repositorio.aplicarRegistro(cambiada);
+    EXPECT_FALSE(repositorio.obtenerPorEmail("ana@correo.com").has_value());
+    EXPECT_EQ(repositorio.obtenerPorEmail("otro@correo.com")->id, ana.id);
+    cambiada.activo = false;
+    repositorio.aplicarRegistro(cambiada);
+    EXPECT_FALSE(repositorio.obtenerPorId(ana.id).has_value());
+    EXPECT_FALSE(repositorio.obtenerPorNombre("ana").has_value());
+
+    // Un usuario eliminado que llega por primera vez queda guardado pero no es visible.
+    Usuario borrado = nuevoUsuario("caro");
+    borrado.id = 7;
+    borrado.activo = false;
+    repositorio.aplicarRegistro(borrado);
+    EXPECT_FALSE(repositorio.obtenerPorId(7).has_value());
+    EXPECT_EQ(repositorio.siguienteId(), 8u);
+}
+
+TEST(RepositorioArchivoTest, ExportarYReemplazarReconstruyenElIndice) {
+    CarpetaTemporal origen;
+    CarpetaTemporal destino;
+    RepositorioArchivo primario(origen.ruta().string(), 16);
+    for (int i = 0; i < 40; ++i) primario.crear(nuevoUsuario("usuario" + std::to_string(i)));
+
+    std::ostringstream exportado;
+    primario.exportar(exportado);
+    EXPECT_EQ(exportado.str().size(), kTamanoCabeceraUsuarios + 40 * sizeof(RegistroUsuario));
+
+    RepositorioArchivo replica(destino.ruta().string(), 16);
+    replica.crear(nuevoUsuario("se-descarta"));
+    const std::string temporal = destino.archivo("usuarios.dat.nuevo");
+    escribirBytes(temporal, exportado.str());
+    replica.reemplazarCon(temporal);
+
+    EXPECT_FALSE(fs::exists(temporal));
+    EXPECT_FALSE(replica.obtenerPorNombre("se-descarta").has_value());
+    EXPECT_EQ(replica.siguienteId(), 41u);
+    EXPECT_EQ(replica.obtenerPorNombre("usuario39")->id, 40u);
+    EXPECT_EQ(replica.registrosRecuperados(), 40u);  // el índice se reconstruyó registro por registro
+    EXPECT_TRUE(replica.disponible());
+
+    // Y sigue funcionando al reabrirlo.
+    const Usuario nuevo = replica.crear(nuevoUsuario("nuevo"));
+    EXPECT_EQ(nuevo.id, 41u);
+}
+
+TEST(RepositorioArchivoTest, ReemplazarConUnArchivoInvalidoNoCambiaNada) {
+    CarpetaTemporal carpeta;
+    RepositorioArchivo repositorio(carpeta.ruta().string());
+    repositorio.crear(nuevoUsuario("ana"));
+    const std::string temporal = carpeta.archivo("basura");
+    escribirBytes(temporal, "esto no es usuarios.dat");
+    EXPECT_THROW(repositorio.reemplazarCon(temporal), ErrorAlmacenamiento);
+    EXPECT_THROW(repositorio.reemplazarCon(carpeta.archivo("no-existe")), ErrorAlmacenamiento);
+    EXPECT_TRUE(repositorio.obtenerPorNombre("ana").has_value());
+}
+
+TEST(RepositorioArchivoTest, SiNoSePuedeRenombrarSeConservanLosDatos) {
+    CarpetaTemporal carpeta;
+    CarpetaTemporal otra;
+    RepositorioArchivo repositorio(carpeta.ruta().string());
+    repositorio.crear(nuevoUsuario("ana"));
+    std::ostringstream exportado;
+    repositorio.exportar(exportado);
+    const std::string valida = otra.archivo("valida");
+    escribirBytes(valida, exportado.str());
+    fs::remove(carpeta.ruta() / "usuarios.dat");
+    // El destino ahora es una carpeta no vacía: el rename falla y se informa el error.
+    fs::create_directories(carpeta.ruta() / "usuarios.dat" / "ocupado");
+    EXPECT_THROW(repositorio.reemplazarCon(valida), std::exception);
 }

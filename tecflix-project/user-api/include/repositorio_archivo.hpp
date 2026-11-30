@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -34,6 +35,11 @@ public:
     std::optional<Usuario> obtenerPorEmail(const std::string& email) override;
     bool actualizar(const Usuario& usuario) override;
     bool disponible() override;
+    void aplicarRegistro(const Usuario& usuario) override;
+    void exportar(std::ostream& salida) override;
+    // Renombra el archivo sobre usuarios.dat (atómico), borra indice.idx y lo reconstruye con
+    // la recuperación de 11.7. Cada nodo construye su propio índice.
+    void reemplazarCon(const std::string& rutaArchivo) override;
 
     // Siguiente id que se asignaría (para las pruebas y el log de arranque).
     uint64_t siguienteId();
@@ -41,6 +47,7 @@ public:
     uint64_t registrosRecuperados() const { return registrosRecuperados_; }
 
 private:
+    void abrir();
     void abrirArchivoDatos();
     // Lee todos los registros: arma las tablas, calcula el siguiente id y repara el índice.
     void recorrerRegistros();
@@ -60,8 +67,10 @@ private:
 
     std::mutex mutex_;
     std::string rutaDatos_;
+    std::string rutaIndice_;
+    size_t capacidadCacheBTree_;
     std::fstream datos_;
-    BTreeIndex indice_;
+    std::unique_ptr<BTreeIndex> indice_;  // se recrea al reemplazar los archivos (instantánea)
     std::unordered_map<std::string, uint32_t> idPorNombre_;
     std::unordered_map<std::string, uint32_t> idPorEmail_;
     uint64_t siguienteId_ = 1;  // uint64_t para detectar que se agotaron los ids de uint32_t

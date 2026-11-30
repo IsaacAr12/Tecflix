@@ -168,6 +168,17 @@ TEST(ServidorHttpV2, SaludPublicaElNodoYSoloFallaPorDependenciasCriticas) {
     EXPECT_EQ(cliente->Get("/salud")->status, 503);
 }
 
+TEST(ServidorHttpV2, SaludIncluyeLosDatosExtraActuales) {
+    ServidorHttp servidor{"user-api", "2.0", "*", "A"};
+    std::string rol = "replica";
+    servidor.agregarDatoSalud("rol", [&rol] { return nlohmann::json(rol); });
+    pruebas::ServidorEnSegundoPlano activo(servidor);
+    auto cliente = activo.cliente();
+    EXPECT_EQ(json::parse(cliente->Get("/salud")->body)["rol"], "replica");
+    rol = "primario";  // se evalúa en cada consulta
+    EXPECT_EQ(json::parse(cliente->Get("/salud")->body)["rol"], "primario");
+}
+
 TEST(ServidorHttpV2, SinNodoNoSePublica) {
     ServidorHttp servidor{"metadata-api", "1.0", "*"};
     pruebas::ServidorEnSegundoPlano activo(servidor);

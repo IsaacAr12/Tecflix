@@ -4,6 +4,8 @@
 #include <httplib.h>
 
 #include <functional>
+#include <nlohmann/json.hpp>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -35,6 +37,10 @@ public:
     // dependencia crítica caída (la que impide la función principal) responde 503, para
     // que HAProxy no saque de servicio una instancia que todavía puede atender.
     void agregarVerificacionSalud(std::string dependencia, std::function<bool()> verificacion, bool critica = true);
+
+    // Agrega un campo a la respuesta de GET /salud (por ejemplo "rol" en Usuarios, SPEC 14.4).
+    // La función se evalúa en cada consulta.
+    void agregarDatoSalud(std::string campo, std::function<nlohmann::json()> valor);
 
     // O5: cantidad de hilos que atienden peticiones. 0 deja el valor por defecto de httplib.
     // Debe llamarse antes de escuchar().
@@ -73,6 +79,7 @@ private:
     std::string nodo_;
     httplib::Server servidor_;
     std::vector<Verificacion> verificaciones_;
+    std::vector<std::pair<std::string, std::function<nlohmann::json()>>> datosSalud_;
     bool comprimir_ = false;
 
     Contador peticiones_;

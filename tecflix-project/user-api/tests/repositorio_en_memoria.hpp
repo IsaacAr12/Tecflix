@@ -4,7 +4,11 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <fstream>
 #include <stdexcept>
+
+#include "registro_usuario.hpp"
+#include "btree_index.hpp"
 
 #include "repositorio_usuarios.hpp"
 
@@ -56,6 +60,39 @@ public:
     }
 
     bool disponible() override { return !fallando_; }
+
+    void aplicarRegistro(const Usuario& usuario) override {
+        const std::lock_guard<std::mutex> candado(mutex_);
+        usuarios_[usuario.id] = usuario;
+        ultimoId_ = std::max(ultimoId_, usuario.id);
+    }
+
+    void exportar(std::ostream& salida) override {
+        const std::lock_guard<std::mutex> candado(mutex_);
+        const CabeceraUsuarios cabecera = cabeceraActual();
+        salida.write(reinterpret_cast<const char*>(&cabecera), sizeof(cabecera));
+        for (const auto& [id, usuario] : usuarios_) {
+            const RegistroUsuario registro = aRegistro(usuario);
+            salida.write(reinterpret_cast<const char*>(&registro), sizeof(registro));
+        }
+    }
+
+    void reemplazarCon(const std::string& rutaArchivo) override {
+        std::ifstream archivo(rutaArchivo, std::ios::binary);
+        CabeceraUsuarios cabecera;
+        archivo.read(reinterpret_cast<char*>(&cabecera), sizeof(cabecera));
+        if (!archivo || !cabeceraValida(cabecera)) throw ErrorAlmacenamiento("instantánea inválida");
+        std::map<uint32_t, Usuario> nuevos;
+        RegistroUsuario registro;
+        uint32_t ultimo = 0;
+        while (archivo.read(reinterpret_cast<char*>(&registro), sizeof(registro))) {
+            nuevos[registro.id] = desdeRegistro(registro);
+            ultimo = std::max(ultimo, registro.id);
+        }
+        const std::lock_guard<std::mutex> candado(mutex_);
+        usuarios_ = std::move(nuevos);
+        ultimoId_ = ultimo;
+    }
 
     // Simula un disco roto: obtenerPorId lanza una excepción inesperada.
     void simularFalloDeDisco(bool activo) { fallando_ = activo; }

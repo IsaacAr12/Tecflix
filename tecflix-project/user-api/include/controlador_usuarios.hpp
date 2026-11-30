@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 
+#include "replicador.hpp"
 #include "servicio_usuarios.hpp"
 
 namespace tecflix::usuarios {
@@ -19,13 +20,20 @@ namespace tecflix::usuarios {
 //   PUT    /usuarios/{id}            X-Usuario-Id propio
 //   DELETE /usuarios/{id}            X-Usuario-Id propio
 //   GET    /usuarios/{id}/cuota      X-Usuario-Id propio, o interno
-//   POST   /usuarios/{id}/uso        interno
+//   POST   /usuarios/{id}/uso        interno (X-Id-Operacion opcional, SPEC 17.6)
+//
+// V2.0 (SPEC 17.7), solo si hay Replicador:
+//   GET    /salud/escritura          sin autenticación: 200 si es primario con lease vigente, si no 503
+//   POST   /interno/replicacion      interno
+//   GET    /interno/instantanea      interno, solo el primario
+//   POST   /interno/instantanea/confirmar   interno, solo el primario
 //
 // En cada ruta con {id} el orden es: formato del id (400), identidad (401), permiso (403) y
 // existencia (404).
 class ControladorUsuarios {
 public:
-    ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno);
+    // replicador: nullptr en una sola máquina (V1.0); /salud/escritura responde siempre 200.
+    ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno, Replicador* replicador = nullptr);
 
     void registrarRutas(httplib::Server& servidor);
 
@@ -36,8 +44,11 @@ private:
     // Primer grupo de la ruta como id de usuario. Lanza DatosInvalidos si no es un entero de 1 a 4294967295.
     static uint32_t idDeLaRuta(const httplib::Request& req);
 
+    void registrarRutasReplicacion(httplib::Server& servidor);
+
     ServicioUsuarios& servicio_;
     std::string tokenInterno_;
+    Replicador* replicador_;
 };
 
 }  // namespace tecflix::usuarios

@@ -458,3 +458,40 @@ TEST_F(ControladorUsuariosTest, UnaRutaQueNoExisteResponde404ConElFormatoDelSpec
     EXPECT_EQ(res->status, 404);
     EXPECT_EQ(codigo(res), "NO_ENCONTRADO");
 }
+
+// ---------------------------------------------------------------- V2.0 (SPEC 17), una sola instancia
+
+TEST_F(ControladorUsuariosTest, SinReplicacionLaInstanciaSiempreEsLaQueEscribe) {
+    auto res = cliente->Get("/salud/escritura");
+    ASSERT_TRUE(res);
+    EXPECT_EQ(res->status, 200);
+    EXPECT_EQ(cuerpo(res)["rol"], "primario");
+}
+
+TEST_F(ControladorUsuariosTest, SinReplicacionLosEndpointsInternosNoExisten) {
+    EXPECT_EQ(cliente->Post("/interno/replicacion", interno(), "{}", "application/json")->status, 404);
+    EXPECT_EQ(cliente->Get("/interno/instantanea", interno())->status, 404);
+    EXPECT_EQ(cliente->Post("/interno/instantanea/confirmar", interno(), "{}", "application/json")->status, 404);
+    EXPECT_EQ(cliente->Post("/interno/replicacion", "{}", "application/json")->status, 401);
+}
+
+TEST_F(ControladorUsuariosTest, UsoConElMismoIdOperacionSeAplicaUnaSolaVez) {
+    registrar("ana");
+    httplib::Headers cabeceras = interno();
+    cabeceras.emplace("X-Id-Operacion", "6f1c-reserva");
+
+    auto primera = enviarJson("POST", "/usuarios/1/uso", {{"delta_bytes", 300}}, cabeceras);
+    auto reintento = enviarJson("POST", "/usuarios/1/uso", {{"delta_bytes", 300}}, cabeceras);
+
+    ASSERT_TRUE(primera && reintento);
+    EXPECT_EQ(primera->status, 200);
+    EXPECT_EQ(reintento->status, 200);
+    EXPECT_EQ(cuerpo(reintento), cuerpo(primera));
+    EXPECT_EQ(cuerpo(reintento)["usado_bytes"], 300);
+    EXPECT_EQ(repositorio.obtenerPorId(1)->usadoBytes, 300u);
+
+    // Sin el encabezado se aplica cada vez, como en la V1.0.
+    enviarJson("POST", "/usuarios/1/uso", {{"delta_bytes", 100}}, interno());
+    enviarJson("POST", "/usuarios/1/uso", {{"delta_bytes", 100}}, interno());
+    EXPECT_EQ(repositorio.obtenerPorId(1)->usadoBytes, 500u);
+}

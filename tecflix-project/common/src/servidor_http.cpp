@@ -113,6 +113,10 @@ void ServidorHttp::agregarVerificacionSalud(std::string dependencia, std::functi
     verificaciones_.push_back({std::move(dependencia), std::move(verificacion), critica});
 }
 
+void ServidorHttp::agregarDatoSalud(std::string campo, std::function<nlohmann::json()> valor) {
+    datosSalud_.emplace_back(std::move(campo), std::move(valor));
+}
+
 void ServidorHttp::configurarHilos(size_t hilos) {
     if (hilos == 0) return;
     servidor_.new_task_queue = [hilos] { return new httplib::ThreadPool(hilos); };
@@ -160,6 +164,7 @@ void ServidorHttp::responderSalud(httplib::Response& res) const {
                              {"version", version_},
                              {"dependencias", dependencias}};
     if (!nodo_.empty()) cuerpo["nodo"] = nodo_;
+    for (const auto& [campo, valor] : datosSalud_) cuerpo[campo] = valor();
     http::responderJson(res, puedeAtender ? 200 : 503, cuerpo);
 }
 

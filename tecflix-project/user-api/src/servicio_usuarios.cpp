@@ -106,11 +106,14 @@ Usuario ServicioUsuarios::registrar(const json& datos) {
     usuario.credenciales = hasher_.generar(clave);  // antes del candado: es la parte lenta
 
     const std::lock_guard<std::mutex> candado(mutex_);
+    verificarPuedeEscribir();
     if (repositorio_.obtenerPorNombre(nombre)) {
         throw ErrorApi(TipoError::Conflicto, "El nombre de usuario ya está registrado");
     }
     if (repositorio_.obtenerPorEmail(email)) throw ErrorApi(TipoError::Conflicto, "El email ya está registrado");
-    return repositorio_.crear(usuario);
+    const Usuario nuevo = repositorio_.crear(usuario);
+    replicar(nuevo);
+    return nuevo;
 }
 
 Usuario ServicioUsuarios::iniciarSesion(const json& datos) {
@@ -156,6 +159,7 @@ Usuario ServicioUsuarios::actualizar(uint32_t id, const Solicitante& solicitante
     }
 
     const std::lock_guard<std::mutex> candado(mutex_);
+    verificarPuedeEscribir();
     std::optional<Usuario> usuario = repositorio_.obtenerPorId(id);
     if (!usuario) usuarioNoEncontrado();
 
@@ -171,6 +175,7 @@ Usuario ServicioUsuarios::actualizar(uint32_t id, const Solicitante& solicitante
         usuario->email = email;
     }
     if (!repositorio_.actualizar(*usuario)) usuarioNoEncontrado();
+    replicar(*usuario);
     return *usuario;
 }
 
@@ -178,6 +183,7 @@ void ServicioUsuarios::eliminar(uint32_t id, const Solicitante& solicitante) {
     autorizarPropio(id, solicitante);
 
     const std::lock_guard<std::mutex> candado(mutex_);
+    verificarPuedeEscribir();
     std::optional<Usuario> usuario = repositorio_.obtenerPorId(id);
     if (!usuario) usuarioNoEncontrado();
     if (usuario->usadoBytes > 0) {
@@ -186,12 +192,36 @@ void ServicioUsuarios::eliminar(uint32_t id, const Solicitante& solicitante) {
     }
     usuario->activo = false;
     if (!repositorio_.actualizar(*usuario)) usuarioNoEncontrado();
+    replicar(*usuario);
 }
 
 Usuario ServicioUsuarios::registrarUso(uint32_t id, int64_t deltaBytes) {
     // La lectura, la verificación y la escritura van bajo el mismo candado: es lo que hace
     // atómica la reserva de cuota (SPEC 6.9).
     const std::lock_guard<std::mutex> candado(mutex_);
+    verificarPuedeEscribir();
+    const Usuario usuario = aplicarUso(id, deltaBytes);
+    replicar(usuario);
+    return usuario;
+}
+
+nlohmann::json ServicioUsuarios::registrarUso(uint32_t id, int64_t deltaBytes, const std::string& idOperacion) {
+    const std::lock_guard<std::mutex> candado(mutex_);
+    verificarPuedeEscribir();
+    if (!idOperacion.empty()) {
+        if (std::optional<json> previa = operaciones_.buscar(idOperacion)) {
+            operacionesRepetidas_.sumar();
+            return *previa;  // ya se aplicó: misma respuesta, sin volver a sumar (SPEC 17.6)
+        }
+    }
+    const Usuario usuario = aplicarUso(id, deltaBytes);
+    const json respuesta = usuario.cuotaAJson();
+    operaciones_.guardar(idOperacion, respuesta);
+    replicar(usuario, idOperacion, respuesta);
+    return respuesta;
+}
+
+Usuario ServicioUsuarios::aplicarUso(uint32_t id, int64_t deltaBytes) {
     std::optional<Usuario> usuario = repositorio_.obtenerPorId(id);
     if (!usuario) usuarioNoEncontrado();
 
@@ -216,5 +246,18 @@ Usuario ServicioUsuarios::registrarUso(uint32_t id, int64_t deltaBytes) {
 }
 
 bool ServicioUsuarios::almacenamientoDisponible() { return repositorio_.disponible(); }
+
+void ServicioUsuarios::ejecutarExclusivo(const std::function<void()>& accion) {
+    const std::lock_guard<std::mutex> candado(mutex_);
+    accion();
+}
+
+void ServicioUsuarios::verificarPuedeEscribir() {
+    if (replicacion_ != nullptr) replicacion_->verificarPuedeEscribir();
+}
+
+void ServicioUsuarios::replicar(const Usuario& usuario, const std::string& idOperacion, const json& respuesta) {
+    if (replicacion_ != nullptr) replicacion_->replicar(usuario, idOperacion, respuesta);
+}
 
 }  // namespace tecflix::usuarios

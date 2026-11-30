@@ -10,11 +10,24 @@
 //   NODO_ID                      A o B (SPEC 14.4); se publica en /salud
 //   HILOS_HTTP                   hilos del servidor HTTP (O5); 0 = valor por defecto de httplib
 //   COMPRIMIR_RESPUESTAS         1 por defecto; 0 apaga la compresión gzip de JSON (O7)
+// Replicación primario/réplica (SPEC 17). Se activa si URL_PAR_USUARIOS está definida:
+//   URL_PAR_USUARIOS             URL directa de la otra instancia (http://<ip-par>:9081)
+//   URI_MONGO                    replica set donde vive el documento de liderazgo
+//   NODO_ID                      A o B (obligatoria con replicación)
+//   NODO_PAR                     el otro nodo (por defecto, B si NODO_ID es A y viceversa)
+//   LIDERAZGO_LEASE_SEG          10 por defecto
+//   LIDERAZGO_RENOVAR_SEG        2 por defecto
 #include <csignal>
 #include <iostream>
+#include <memory>
+#include <mongocxx/instance.hpp>
 
+#include "almacen_liderazgo_mongo.hpp"
+#include "cliente_par.hpp"
 #include "controlador_usuarios.hpp"
+#include "gestor_liderazgo.hpp"
 #include "hasher_clave.hpp"
+#include "replicador.hpp"
 #include "repositorio_archivo.hpp"
 #include "servicio_usuarios.hpp"
 #include "tecflix/configuracion.hpp"
@@ -59,10 +72,38 @@ int main() {
         RepositorioArchivo repositorio(directorioDatos, static_cast<size_t>(nodosEnCache));
         HasherPbkdf2 hasher;
         ServicioUsuarios servicio(repositorio, hasher, static_cast<uint64_t>(cuota));
-        ServidorHttp servidor(kServicio, kVersion, origenWeb, leerEntorno("NODO_ID", ""));
+        const std::string nodo = leerEntorno("NODO_ID", "");
+        ServidorHttp servidor(kServicio, kVersion, origenWeb, nodo);
         servidor.aplicarOpcionesDelEntorno();
         servidor.agregarVerificacionSalud("almacenamiento", [&servicio] { return servicio.almacenamientoDisponible(); });
-        ControladorUsuarios controlador(servicio, tokenInterno);
+
+        // V2.0: primario y réplica (SPEC 17). Sin URL_PAR_USUARIOS, una sola instancia como en la V1.0.
+        const std::string urlPar = leerEntorno("URL_PAR_USUARIOS", "");
+        std::unique_ptr<mongocxx::instance> instanciaMongo;
+        std::unique_ptr<AlmacenLiderazgoMongo> almacenLiderazgo;
+        std::unique_ptr<GestorLiderazgo> gestor;
+        std::unique_ptr<ClienteParHttp> clientePar;
+        std::unique_ptr<Replicador> replicador;
+        if (!urlPar.empty()) {
+            if (nodo.empty()) throw ErrorConfiguracion("NODO_ID es obligatoria cuando URL_PAR_USUARIOS está definida");
+            const std::string par = leerEntorno("NODO_PAR", nodo == "A" ? "B" : "A");
+            GestorLiderazgo::Opciones opciones;
+            opciones.lease = std::chrono::seconds(leerEntornoEntero("LIDERAZGO_LEASE_SEG", 10));
+            opciones.renovar = std::chrono::seconds(leerEntornoEntero("LIDERAZGO_RENOVAR_SEG", 2));
+
+            instanciaMongo = std::make_unique<mongocxx::instance>();
+            almacenLiderazgo = std::make_unique<AlmacenLiderazgoMongo>(leerEntornoObligatorio("URI_MONGO"));
+            gestor = std::make_unique<GestorLiderazgo>(*almacenLiderazgo, nodo, par, opciones);
+            clientePar = std::make_unique<ClienteParHttp>(urlPar, tokenInterno);
+            replicador = std::make_unique<Replicador>(*gestor, *clientePar, servicio, repositorio, directorioDatos);
+            gestor->arrancar();
+            gestor->iniciar();
+            replicador->iniciar();
+            std::cout << kServicio << ": replicación activa con " << par << " (" << urlPar << "), rol inicial "
+                      << gestor->rol() << std::endl;
+        }
+        servidor.agregarDatoSalud("rol", [&gestor] { return gestor ? gestor->rol() : std::string("primario"); });
+        ControladorUsuarios controlador(servicio, tokenInterno, replicador.get());
         controlador.registrarRutas(servidor.rutas());
 
         servidorActivo = &servidor;
@@ -72,6 +113,8 @@ int main() {
         std::cout << kServicio << " escuchando en el puerto " << puerto << " (datos en " << directorioDatos
                   << ", próximo id " << repositorio.siguienteId() << ")" << std::endl;
         const bool ok = servidor.escuchar("0.0.0.0", puerto);
+        if (replicador) replicador->detener();
+        if (gestor) gestor->detener();  // si era primario, libera el lease para que el par lo tome ya
         Telemetria::finalizar();
         if (!ok) {
             std::cerr << "No se pudo abrir el puerto " << puerto << "\n";

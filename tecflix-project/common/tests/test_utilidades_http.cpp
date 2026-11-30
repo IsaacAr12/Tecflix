@@ -69,3 +69,32 @@ TEST(UtilidadesHttp, NormalizaRutas) {
     EXPECT_EQ(http::normalizarRuta("/videos/656f1a2b3c4d5e6f7a8b9c0d/seg-0-00001.m4s"), "/videos/:id/:archivo");
     EXPECT_EQ(http::normalizarRuta("//salud/"), "/salud");
 }
+
+TEST(UtilidadesHttp, CodificaYDecodificaBase64) {
+    // Vectores de la RFC 4648, sección 10.
+    const std::pair<std::string, std::string> casos[] = {
+        {"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"},
+        {"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"},
+    };
+    for (const auto& [texto, codificado] : casos) {
+        EXPECT_EQ(http::codificarBase64(texto), codificado);
+        std::string salida;
+        ASSERT_TRUE(http::decodificarBase64(codificado, salida));
+        EXPECT_EQ(salida, texto);
+    }
+    // Bytes binarios, incluidos el 0 y el 255.
+    std::string binario;
+    for (int i = 0; i < 256; ++i) binario.push_back(static_cast<char>(i));
+    std::string vuelta;
+    ASSERT_TRUE(http::decodificarBase64(http::codificarBase64(binario), vuelta));
+    EXPECT_EQ(vuelta, binario);
+}
+
+TEST(UtilidadesHttp, RechazaBase64Invalido) {
+    std::string salida;
+    EXPECT_FALSE(http::decodificarBase64("abc", salida));       // largo que no es múltiplo de 4
+    EXPECT_FALSE(http::decodificarBase64("ab$d", salida));      // carácter fuera del alfabeto
+    EXPECT_FALSE(http::decodificarBase64("a=bc", salida));      // relleno en medio
+    EXPECT_FALSE(http::decodificarBase64("ab=c", salida));      // '=' seguido de otro carácter
+    EXPECT_FALSE(http::decodificarBase64("Zg==Zg==", salida));  // relleno antes del último bloque
+}

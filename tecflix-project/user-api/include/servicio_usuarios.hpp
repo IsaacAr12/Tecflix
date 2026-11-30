@@ -8,6 +8,8 @@
 #include <string>
 
 #include "hasher_clave.hpp"
+#include "tabla_operaciones.hpp"
+#include "tecflix/telemetria.hpp"
 #include "repositorio_usuarios.hpp"
 #include "usuario.hpp"
 
@@ -21,6 +23,19 @@ struct Solicitante {
 
     static Solicitante deUsuario(uint32_t id) { return {false, id}; }
     static Solicitante deApiInterno() { return {true, 0}; }
+};
+
+// Lo que la V2.0 agrega a cada escritura (SPEC 17.3). Lo implementa el Replicador; sin él
+// (desarrollo con una sola máquina) el servicio funciona exactamente como en la V1.0.
+class IReplicacionEscrituras {
+public:
+    virtual ~IReplicacionEscrituras() = default;
+    // Paso 1: lanza ErrorApi(NoEsPrimario) si esta instancia no puede escribir. No cambia nada.
+    virtual void verificarPuedeEscribir() = 0;
+    // Pasos 3 a 6, después de aplicar el cambio en los archivos: envía el registro completo a la
+    // réplica. Lanza ErrorApi(NoEsPrimario) si dejó de ser primario en el camino.
+    virtual void replicar(const Usuario& usuario, const std::string& idOperacion,
+                          const nlohmann::json& respuestaOperacion) = 0;
 };
 
 // Reglas de negocio del API de usuarios (SPEC 11): validaciones, permisos, unicidad, cuota y
@@ -60,6 +75,16 @@ public:
     // POST /usuarios/{id}/uso (interno, SPEC 6.9). Positivo reserva y negativo libera. Es atómico:
     // lanza CuotaExcedida (413) sin cambiar nada si la reserva no cabe. El uso no baja de 0.
     Usuario registrarUso(uint32_t id, int64_t deltaBytes);
+    // Igual, con X-Id-Operacion (SPEC 17.6): si esa operación ya se aplicó, devuelve la misma
+    // respuesta sin volver a sumar. Devuelve el cuerpo de la respuesta (cuota del usuario).
+    nlohmann::json registrarUso(uint32_t id, int64_t deltaBytes, const std::string& idOperacion);
+
+    // V2.0: sin replicación (nullptr) se comporta como la V1.0.
+    void configurarReplicacion(IReplicacionEscrituras* replicacion) { replicacion_ = replicacion; }
+    TablaOperaciones& operaciones() { return operaciones_; }
+    // Ejecuta `accion` con el mismo candado que las escrituras. Lo usa el Replicador para crear
+    // y aplicar instantáneas y replicaciones en el mismo orden que las escrituras (SPEC 17.3).
+    void ejecutarExclusivo(const std::function<void()>& accion);
 
     bool almacenamientoDisponible();
 
@@ -76,6 +101,15 @@ private:
     // que el de uno real, para que el tiempo de respuesta no revele qué usuarios existen.
     CredencialesClave credencialesFalsas_;
     std::mutex mutex_;
+
+    // Asumen que el mutex está tomado.
+    void verificarPuedeEscribir();
+    void replicar(const Usuario& usuario, const std::string& idOperacion = "", const nlohmann::json& respuesta = {});
+    Usuario aplicarUso(uint32_t id, int64_t deltaBytes);
+
+    IReplicacionEscrituras* replicacion_ = nullptr;
+    TablaOperaciones operaciones_;
+    Contador operacionesRepetidas_{"operaciones_repetidas_total", "Reintentos de /uso detectados por X-Id-Operacion"};
 };
 
 }  // namespace tecflix::usuarios
