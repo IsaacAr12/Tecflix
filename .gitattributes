@@ -1,0 +1,5 @@
+# Los scripts se ejecutan dentro de contenedores Linux: siempre con finales de línea LF,
+# aunque se clonen en Windows (con CRLF, "#!/bin/sh\r" no existe y el script da "not found").
+*.sh text eol=lf
+# Respuestas HTTP crudas de HAProxy: se guardan tal cual (CRLF, como exige HTTP).
+*.http -text
