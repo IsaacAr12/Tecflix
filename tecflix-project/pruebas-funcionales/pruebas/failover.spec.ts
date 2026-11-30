@@ -1,7 +1,7 @@
 // Failover (SPEC 25.2): con la sesión iniciada se detiene el HAProxy de A y la web sigue con el
 // de B; se detiene una instancia de Usuarios y, tras unos segundos, se puede iniciar sesión y
 // subir. Detiene contenedores, así que solo corre con TECFLIX_PRUEBAS_FAILOVER=1 (en el CI sí).
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,22 @@ function compose(...argumentos: string[]) {
   execFileSync("docker", ["compose", "-f", COMPOSE, ...argumentos], { stdio: "inherit" });
 }
 
-test.describe.configure({ mode: "serial" });
+// Diagnóstico: deja en la salida de la prueba cada petición del navegador a los HAProxy, las que
+// fallan y la consola. Si la prueba falla, el reporte lo muestra.
+function registrarPeticiones(page: Page) {
+  const inicio = Date.now();
+  const marca = () => `+${((Date.now() - inicio) / 1000).toFixed(1)}s`;
+  page.on("request", (r) => {
+    if (/:1?808[123]\//.test(r.url())) console.log(`${marca()} -> ${r.method()} ${r.url()}`);
+  });
+  page.on("requestfinished", async (r) => {
+    if (/:1?808[123]\//.test(r.url())) console.log(`${marca()} <- ${(await r.response())?.status()} ${r.method()} ${r.url()}`);
+  });
+  page.on("requestfailed", (r) => console.log(`${marca()} xx ${r.method()} ${r.url()}: ${r.failure()?.errorText}`));
+  page.on("console", (m) => console.log(`${marca()} consola ${m.type()}: ${m.text()}`));
+  page.on("pageerror", (e) => console.log(`${marca()} error de página: ${e.message}`));
+}
+
 test.skip(process.env.TECFLIX_PRUEBAS_FAILOVER !== "1", "Defina TECFLIX_PRUEBAS_FAILOVER=1 para detener contenedores");
 
 test("si cae el HAProxy de A, la lista y la reproducción siguen con el de B", async ({ page, request }) => {
@@ -21,10 +36,12 @@ test("si cae el HAProxy de A, la lista y la reproducción siguen con el de B", a
   const titulo = `Failover ${Date.now()}`;
   const id = await subirPorApi(request, usuario, titulo, { visibilidad: "publico" });
   expect(await esperarProcesado(request, usuario, id)).toBe("listo");
+  registrarPeticiones(page);
   await entrarComo(page, usuario);
   await expect(tarjeta(page, titulo)).toBeVisible();
 
   compose("stop", "haproxy-a");
+  console.log("haproxy-a detenido");
   try {
     await page.reload();
     await expect(tarjeta(page, titulo)).toBeVisible({ timeout: 30_000 });
@@ -42,6 +59,7 @@ test("si cae el HAProxy de A, la lista y la reproducción siguen con el de B", a
 });
 
 test("si cae una instancia de Usuarios, se puede iniciar sesión y subir", async ({ page, request }) => {
+  registrarPeticiones(page);
   const usuario = await crearUsuario(request, "fo");
   compose("stop", "user-api-a");
   try {
