@@ -13,5 +13,7 @@ COPY nginx.conf /etc/nginx/conf.d/default.conf
 # El usuario nginx (101) debe poder reescribir config.js al arrancar.
 COPY --from=compilacion --chown=101:101 /app/dist /usr/share/nginx/html
 # Los scripts de /docker-entrypoint.d se ejecutan antes de arrancar nginx.
-COPY docker/40-config.sh /docker-entrypoint.d/40-config.sh
+# --chmod: nginx solo ejecuta los scripts de /docker-entrypoint.d que tienen permiso de ejecución;
+# sin él, config.js se queda con las URL por defecto (localhost) y no hay failover.
+COPY --chmod=755 docker/40-config.sh /docker-entrypoint.d/40-config.sh
 EXPOSE 5173
