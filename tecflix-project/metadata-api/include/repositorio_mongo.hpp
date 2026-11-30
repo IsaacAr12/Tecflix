@@ -38,6 +38,10 @@ public:
     bool actualizarProcesamiento(const VideoMetadata& video) override;
     bool eliminar(const std::string& id) override;
     bool disponible() override;
+    std::vector<VideoMetadata> listarInternos(const FiltroInterno& filtro) override;
+    bool cambiarNodo(const std::string& id, const std::string& nodo, bool agregar) override;
+    bool registrarLatido(const std::string& id, const std::string& nodo) override;
+    bool marcarInterrumpido(const std::string& id, int64_t latidoAntesMs, const std::string& mensaje) override;
 
     // Un ObjectId válido: 24 caracteres hexadecimales.
     static bool idValido(const std::string& id);

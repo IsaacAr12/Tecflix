@@ -16,16 +16,26 @@
 //   NODO_ID                      A o B (SPEC 14.4); se publica en /salud
 //   HILOS_HTTP                   hilos del servidor HTTP (O5); 0 = valor por defecto de httplib
 //   COMPRIMIR_RESPUESTAS         1 por defecto; 0 apaga la compresión gzip de JSON (O7)
+// V2.0, copia de paquetes entre nodos (SPEC 19). Sin URL_PAR_STREAMING la instancia funciona
+// sola, como en la V1.0:
+//   URL_PAR_STREAMING            la otra instancia del API (directo, sin HAProxy)
+//   NODO_PAR_ID                  NODO_ID del par; por defecto B si NODO_ID es A, y A si no
+//   RECONCILIACION_SEG           60 por defecto (SPEC 19.4)
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <memory>
 
 #include "cache_autorizacion.hpp"
 #include "cliente_metadata.hpp"
+#include "cliente_par_streaming.hpp"
 #include "cliente_usuarios.hpp"
+#include "controlador_interno.hpp"
 #include "controlador_streaming.hpp"
 #include "gestor_almacenamiento.hpp"
 #include "pool_transcodificacion.hpp"
+#include "reconciliador.hpp"
+#include "replicador_paquetes.hpp"
 #include "servicio_streaming.hpp"
 #include "tecflix/configuracion.hpp"
 #include "tecflix/servidor_http.hpp"
@@ -83,13 +93,42 @@ int main() {
         PoolTranscodificacion pool(static_cast<size_t>(hilos));
         ServicioStreaming servicio(almacenamiento, usuarios, metadata, transcodificador, pool,
                                    static_cast<uint64_t>(maximoSubida));
-        ServidorHttp servidor(kServicio, kVersion, origenWeb, leerEntorno("NODO_ID", ""));
+        // --- V2.0: copia de paquetes y reconciliación (SPEC 19) ---
+        const std::string nodo = leerEntorno("NODO_ID", "");
+        const std::string urlPar = leerEntorno("URL_PAR_STREAMING", "");
+        std::unique_ptr<ClienteParHttp> clientePar;
+        std::unique_ptr<ReplicadorPaquetes> replicador;
+        std::unique_ptr<Reconciliador> reconciliador;
+        if (!urlPar.empty()) {
+            if (nodo.empty()) throw ErrorConfiguracion("NODO_ID es obligatoria cuando URL_PAR_STREAMING está definida");
+            const std::string par = leerEntorno("NODO_PAR_ID", nodo == "A" ? "B" : "A");
+            const int64_t periodo = leerEntornoEntero("RECONCILIACION_SEG", 60);
+            if (periodo < 1) throw ErrorConfiguracion("RECONCILIACION_SEG debe ser al menos 1");
+            clientePar = std::make_unique<ClienteParHttp>(urlPar, tokenInterno);
+            replicador = std::make_unique<ReplicadorPaquetes>(almacenamiento, *clientePar, metadata, nodo);
+            reconciliador = std::make_unique<Reconciliador>(almacenamiento, metadata, usuarios, *replicador, nodo, par);
+            ConfiguracionNodo configuracion;
+            configuracion.nodo = nodo;
+            configuracion.par = par;
+            configuracion.clientePar = clientePar.get();
+            servicio.configurarNodo(configuracion);
+            replicador->iniciar();
+            reconciliador->iniciar(std::chrono::seconds(periodo));
+            std::cout << kServicio << ": copia de paquetes activa (nodo " << nodo << ", par " << par << ")" << std::endl;
+        }
+
+        ServidorHttp servidor(kServicio, kVersion, origenWeb, nodo);
         servidor.aplicarOpcionesDelEntorno();
         servidor.agregarVerificacionSalud("almacenamiento", [&almacenamiento] { return almacenamiento.disponible(); });
         // SPEC 14.4: sin FFMPEG la instancia todavía reproduce videos, así que no es crítica.
         servidor.agregarVerificacionSalud("ffmpeg", [ffmpegDisponible] { return ffmpegDisponible; }, false);
         ControladorStreaming controlador(servicio, static_cast<uint64_t>(maximoSubida));
         controlador.registrarRutas(servidor.rutas());
+        std::unique_ptr<ControladorInterno> controladorInterno;
+        if (replicador) {
+            controladorInterno = std::make_unique<ControladorInterno>(almacenamiento, *replicador, tokenInterno);
+            controladorInterno->registrarRutas(servidor.rutas());
+        }
 
         servidorActivo = &servidor;
         std::signal(SIGINT, alRecibirSenal);
@@ -97,6 +136,8 @@ int main() {
 
         std::cout << kServicio << " escuchando en el puerto " << puerto << std::endl;
         const bool ok = servidor.escuchar("0.0.0.0", puerto);
+        if (reconciliador) reconciliador->detener();
+        if (replicador) replicador->detener();
         Telemetria::finalizar();
         if (!ok) {
             std::cerr << "No se pudo abrir el puerto " << puerto << "\n";

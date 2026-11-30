@@ -84,6 +84,15 @@ nlohmann::json VideoMetadata::aJson() const {
     return json;
 }
 
+nlohmann::json VideoMetadata::aJsonInterno() const {
+    nlohmann::json json = aJson();
+    json["nodos"] = nodos;
+    json["nodo_procesando"] = nodoProcesando;
+    json["latido_procesamiento"] = latidoProcesamientoMs > 0 ? nlohmann::json(fechaIso8601(latidoProcesamientoMs))
+                                                             : nlohmann::json(nullptr);
+    return json;
+}
+
 VideoMetadata VideoMetadata::desdeJson(const nlohmann::json& datos) {
     if (!datos.is_object()) throw ErrorApi(TipoError::DatosInvalidos, "Se esperaba un objeto JSON");
     VideoMetadata video;

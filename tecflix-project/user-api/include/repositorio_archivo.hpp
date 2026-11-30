@@ -7,8 +7,12 @@
 #include <string>
 #include <unordered_map>
 
+#include <filesystem>
+#include <memory>
+
 #include "btree_index.hpp"
 #include "registro_usuario.hpp"
+#include "replicador.hpp"
 #include "repositorio_usuarios.hpp"
 
 namespace tecflix::usuarios {
@@ -21,7 +25,7 @@ namespace tecflix::usuarios {
 //
 // Seguro entre hilos: un std::mutex protege los dos archivos y las tablas, porque un
 // std::fstream mueve su cabezal en cada lectura.
-class RepositorioArchivo : public IRepositorioUsuarios {
+class RepositorioArchivo : public IRepositorioUsuarios, public IAlmacenReplicable {
 public:
     // Crea la carpeta y los archivos si no existen. Lanza ErrorAlmacenamiento si alguno de los
     // archivos existe pero no es válido.
@@ -34,6 +38,11 @@ public:
     std::optional<Usuario> obtenerPorEmail(const std::string& email) override;
     bool actualizar(const Usuario& usuario) override;
     bool disponible() override;
+
+    // V2.0 (SPEC 17.8): réplica e instantáneas.
+    void aplicarRegistro(const RegistroUsuario& registro) override;
+    void exportar(std::ostream& salida) override;
+    void reemplazarCon(const std::filesystem::path& archivoNuevo) override;
 
     // Siguiente id que se asignaría (para las pruebas y el log de arranque).
     uint64_t siguienteId();
@@ -60,8 +69,12 @@ private:
 
     std::mutex mutex_;
     std::string rutaDatos_;
+    std::string rutaIndice_;
+    size_t capacidadCacheBTree_;
     std::fstream datos_;
-    BTreeIndex indice_;
+    // Puntero porque al reemplazar los archivos (instantánea, 17.4) se crea un índice nuevo,
+    // con la caché vacía (O3).
+    std::unique_ptr<BTreeIndex> indice_;
     std::unordered_map<std::string, uint32_t> idPorNombre_;
     std::unordered_map<std::string, uint32_t> idPorEmail_;
     uint64_t siguienteId_ = 1;  // uint64_t para detectar que se agotaron los ids de uint32_t

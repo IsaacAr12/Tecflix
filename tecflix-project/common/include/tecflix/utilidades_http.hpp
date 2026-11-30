@@ -36,6 +36,11 @@ void verificarTokenInterno(const httplib::Request& req, const std::string& token
 // Comprime `datos` en formato gzip (O7). Devuelve false si zlib falla.
 bool comprimirGzip(const std::string& datos, std::string& salida);
 
+// Base64 estándar (RFC 4648, con relleno '='). Se usa para enviar registros binarios en JSON
+// (SPEC 17.3). decodificarBase64 devuelve false si el texto no es base64 válido.
+std::string codificarBase64(const std::string& datos);
+bool decodificarBase64(const std::string& texto, std::string& salida);
+
 // Ruta con los ids reemplazados (/videos/656f...a1 -> /videos/:id) para etiquetar
 // métricas y spans sin crear una serie por video.
 std::string normalizarRuta(const std::string& ruta);

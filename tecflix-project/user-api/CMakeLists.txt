@@ -11,6 +11,17 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../common ${CMAKE_CURRENT_BINARY_DI
 # Hash de contraseñas (PBKDF2, SPEC 11.6). Del sistema: libssl-dev.
 find_package(OpenSSL REQUIRED)
 
+# V2.0 (SPEC 17.2): el liderazgo se guarda en MongoDB. Mismo driver y versión que Metadata;
+# usa la libmongoc del sistema (paquete libmongoc-dev).
+set(ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(BUILD_VERSION 3.10.2 CACHE STRING "" FORCE)
+set(MONGOCXX_OVERRIDE_DEFAULT_INSTALL_PREFIX OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(mongo-cxx-driver
+    GIT_REPOSITORY https://github.com/mongodb/mongo-cxx-driver.git
+    GIT_TAG r3.10.2
+    GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(mongo-cxx-driver)
+
 add_library(usuarios_core STATIC
     src/btree_index.cpp
     src/usuario.cpp
@@ -19,9 +30,14 @@ add_library(usuarios_core STATIC
     src/repositorio_archivo.cpp
     src/servicio_usuarios.cpp
     src/controlador_usuarios.cpp
+    src/tabla_operaciones.cpp
+    src/gestor_liderazgo.cpp
+    src/almacen_liderazgo_mongo.cpp
+    src/cliente_par.cpp
+    src/replicador.cpp
 )
 target_include_directories(usuarios_core PUBLIC include)
-target_link_libraries(usuarios_core PUBLIC tecflix_common OpenSSL::Crypto)
+target_link_libraries(usuarios_core PUBLIC tecflix_common OpenSSL::Crypto mongocxx_static)
 target_compile_options(usuarios_core PRIVATE -Wall -Wextra)
 tecflix_cobertura(usuarios_core)
 
@@ -36,6 +52,11 @@ if(TECFLIX_PRUEBAS)
         tests/test_repositorio_archivo.cpp
         tests/test_servicio_usuarios.cpp
         tests/test_controlador_usuarios.cpp
+        tests/test_tabla_operaciones.cpp
+        tests/test_gestor_liderazgo.cpp
+        tests/test_replicador.cpp
+        tests/test_almacen_liderazgo_mongo.cpp
+        tests/test_dos_nodos.cpp
         ${TECFLIX_PRUEBAS_COMMON}
     )
     target_include_directories(usuarios_tests PRIVATE tests ${TECFLIX_DIR_PRUEBAS_COMMON})

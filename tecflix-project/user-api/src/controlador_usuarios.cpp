@@ -1,6 +1,8 @@
 #include "controlador_usuarios.hpp"
 
+#include <algorithm>
 #include <limits>
+#include <memory>
 
 #include "tecflix/errores.hpp"
 #include "tecflix/utilidades_http.hpp"
@@ -28,8 +30,13 @@ int64_t leerDelta(const nlohmann::json& cuerpo) {
 
 }  // namespace
 
-ControladorUsuarios::ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno)
-    : servicio_(servicio), tokenInterno_(std::move(tokenInterno)) {}
+ControladorUsuarios::ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno,
+                                         std::function<bool()> puedeEscribir,
+                                         std::function<void(bool)> alTerminarInstantanea)
+    : servicio_(servicio),
+      tokenInterno_(std::move(tokenInterno)),
+      puedeEscribir_(std::move(puedeEscribir)),
+      alTerminarInstantanea_(std::move(alTerminarInstantanea)) {}
 
 uint32_t ControladorUsuarios::idDeLaRuta(const httplib::Request& req) {
     uint32_t id = 0;
@@ -63,7 +70,45 @@ void ControladorUsuarios::registrarRutas(httplib::Server& servidor) {
         const uint32_t id = idDeLaRuta(req);
         http::verificarTokenInterno(req, tokenInterno_);
         const int64_t delta = leerDelta(http::parsearObjetoJson(req.body));
-        http::responderJson(res, 200, servicio_.registrarUso(id, delta).cuotaAJson());
+        http::responderJson(res, 200, servicio_.registrarUsoIdempotente(id, delta, req.get_header_value("X-Id-Operacion")));
+    });
+
+    servidor.Get("/salud/escritura", [this](const httplib::Request&, httplib::Response& res) {
+        res.status = (!puedeEscribir_ || puedeEscribir_()) ? 200 : 503;
+    });
+
+    servidor.Post("/interno/replicacion", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        const nlohmann::json mensaje = http::parsearObjetoJson(req.body);
+        switch (servicio_.aplicarReplicacion(mensaje)) {
+            case Replicador::Resultado::Aceptada:
+                http::responderJson(res, 200, {{"secuencia", mensaje["secuencia"]}});
+                return;
+            case Replicador::Resultado::EpocaObsoleta:
+                http::responderJson(res, 409, {{"error", {{"codigo", "EPOCA_OBSOLETA"},
+                                                         {"mensaje", "La época de la replicación es vieja"}}}});
+                return;
+            case Replicador::Resultado::Conflicto:
+                http::responderJson(res, 409, {{"error", {{"codigo", "CONFLICTO"},
+                                                         {"mensaje", "La réplica necesita una instantánea"}}}});
+                return;
+        }
+    });
+
+    servidor.Get("/interno/instantanea", [this](const httplib::Request& req, httplib::Response& res) {
+        http::verificarTokenInterno(req, tokenInterno_);
+        auto contenido = std::make_shared<std::string>(servicio_.generarInstantanea());
+        auto avisar = alTerminarInstantanea_;
+        res.status = 200;
+        // Con un proveedor de contenido, httplib avisa cuando terminó de enviar (17.4, paso 4).
+        res.set_content_provider(
+            contenido->size(), "application/octet-stream",
+            [contenido](size_t desde, size_t largo, httplib::DataSink& sink) {
+                return sink.write(contenido->data() + desde, std::min(largo, contenido->size() - desde));
+            },
+            [avisar](bool exito) {
+                if (avisar) avisar(exito);
+            });
     });
 
     servidor.Get(R"(/usuarios/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {

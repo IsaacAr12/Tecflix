@@ -42,6 +42,10 @@ public:
     std::string rutaManifest;
     int64_t tamanoOriginalBytes = 0;
     int64_t tamanoBytes = 0;
+    // V2.0 (SPEC 18): no se devuelven al público ni se cambian con PUT.
+    std::vector<std::string> nodos;        // máquinas con el paquete DASH completo
+    std::string nodoProcesando;            // máquina que lo está transcodificando
+    int64_t latidoProcesamientoMs = 0;     // última señal de vida de esa transcodificación
 
     bool esAutor(uint32_t usuarioId) const { return autorId == usuarioId; }
 
@@ -51,6 +55,8 @@ public:
     }
 
     nlohmann::json aJson() const;
+    // aJson() más los campos internos de la V2.0 (solo para los APIs, con X-Token-Interno).
+    nlohmann::json aJsonInterno() const;
 
     // Lee los campos presentes en el JSON (nombres del SPEC, en snake_case) y valida
     // sus tipos. Las reglas de negocio (largos, obligatorios...) las valida el servicio.

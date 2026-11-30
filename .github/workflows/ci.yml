@@ -1,6 +1,9 @@
-# Integración continua (SPEC 10): compila, ejecuta las pruebas unitarias, exige 90 % de
+# Integración continua (SPEC 10 y 24): compila, ejecuta las pruebas unitarias, exige 90 % de
 # cobertura de líneas (medida con gcov; reporte en formato LCOV) y empaqueta los
 # ejecutables como artefactos descargables de cada ejecución.
+# V2.0 (SPEC 24): con esos mismos ejecutables construye y publica las imágenes Docker (GHCR),
+# levanta dos "máquinas" en el runner y corre Playwright (25) y los scripts de k6 en modo humo
+# (23); con un tag v2.* crea el GitHub Release que se descarga en la revisión.
 name: CI
 
 on:
@@ -104,6 +107,13 @@ jobs:
 
   user-api:
     runs-on: ubuntu-24.04
+    # V2.0 (SPEC 24): MongoDB para probar AlmacenLiderazgoMongo (liderazgo con lease, SPEC 17.2).
+    services:
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+    env:
+      TECFLIX_URI_MONGO_PRUEBAS: mongodb://localhost:27017/?serverSelectionTimeoutMS=5000
     defaults:
       run:
         working-directory: tecflix-project
@@ -113,7 +123,7 @@ jobs:
       - name: Dependencias del sistema
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev gcovr
+          sudo apt-get install -y libmongoc-dev libssl-dev libprotobuf-dev protobuf-compiler libcurl4-openssl-dev zlib1g-dev gcovr
 
       - name: Compilar con cobertura
         run: |
@@ -182,3 +192,216 @@ jobs:
           name: cobertura-web-app
           path: tecflix-project/web-app/coverage
           if-no-files-found: ignore
+
+  # --- V2.0 (SPEC 24) --------------------------------------------------------------------
+  # Imágenes Docker construidas con los ejecutables que acaban de pasar las pruebas
+  # (Dockerfile.release) y publicadas en GHCR con la etiqueta del commit; en main, también latest.
+  imagenes:
+    needs: [user-api, metadata-api, streaming-api, web-app]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        working-directory: tecflix-project
+    env:
+      REGISTRO: ghcr.io/isaacar12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with: { name: user-api-linux-x64, path: tecflix-project/user-api/bin }
+      - uses: actions/download-artifact@v4
+        with: { name: metadata-api-linux-x64, path: tecflix-project/metadata-api/bin }
+      - uses: actions/download-artifact@v4
+        with: { name: streaming-api-linux-x64, path: tecflix-project/streaming-api/bin }
+      - uses: actions/download-artifact@v4
+        with: { name: web-app-dist, path: tecflix-project/web-app/dist }
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construir y publicar
+        run: |
+          set -euo pipefail
+          for componente in user-api metadata-api streaming-api web-app; do
+            imagen="$REGISTRO/tecflix-$componente"
+            etiquetas=(-t "$imagen:${GITHUB_SHA}")
+            if [ "$GITHUB_REF" = "refs/heads/main" ]; then etiquetas+=(-t "$imagen:latest"); fi
+            if [ "$GITHUB_REF_TYPE" = "tag" ]; then etiquetas+=(-t "$imagen:$GITHUB_REF_NAME"); fi
+            docker buildx build --push -f "$componente/Dockerfile.release" "${etiquetas[@]}" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" "$componente"
+          done
+
+  # Pruebas funcionales con Playwright (SPEC 25) contra dos "máquinas" en el runner.
+  funcionales:
+    needs: imagenes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    env:
+      REGISTRO: ghcr.io/isaacar12
+      VERSION: ${{ github.sha }}
+      TECFLIX_PRUEBAS_FAILOVER: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Levantar el sistema (dos nodos en una máquina)
+        working-directory: tecflix-project/despliegue
+        run: |
+          docker compose -f dos-nodos-local.compose.yml up -d --no-build
+          ./esperar-sistema.sh
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tecflix-project/pruebas-funcionales/package-lock.json
+
+      - name: Instalar Playwright y ffmpeg
+        working-directory: tecflix-project/pruebas-funcionales
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Pruebas funcionales
+        working-directory: tecflix-project/pruebas-funcionales
+        run: npx playwright test
+
+      - name: Registros de los contenedores
+        if: failure()
+        working-directory: tecflix-project/despliegue
+        run: docker compose -f dos-nodos-local.compose.yml logs --no-color --tail 300
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-reporte
+          path: |
+            tecflix-project/pruebas-funcionales/playwright-report
+            tecflix-project/pruebas-funcionales/test-results
+          if-no-files-found: ignore
+
+  # Scripts de k6 con 5 VUs durante 30 s (SPEC 24). No mide rendimiento (el runner no es
+  # representativo): solo verifica que los scripts siguen funcionando con los APIs.
+  carga-humo:
+    needs: imagenes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    env:
+      REGISTRO: ghcr.io/isaacar12
+      VERSION: ${{ github.sha }}
+      URL_USUARIOS: http://localhost:8081,http://localhost:18081
+      URL_METADATA: http://localhost:8082,http://localhost:18082
+      URL_STREAMING: http://localhost:8083,http://localhost:18083
+      PERFIL: humo
+      USUARIOS_SEMBRADOS: "10"
+    defaults:
+      run:
+        working-directory: tecflix-project/pruebas-carga
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Levantar el sistema (dos nodos en una máquina)
+        working-directory: tecflix-project/despliegue
+        run: |
+          docker compose -f dos-nodos-local.compose.yml up -d --no-build
+          ./esperar-sistema.sh
+
+      - uses: grafana/setup-k6-action@v1
+
+      - name: Generar videos
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          ./generar-videos.sh
+
+      - name: Sembrar
+        run: k6 run -e SEMBRAR_USUARIOS=10 -e SEMBRAR_VIDEOS=2 -e VIDEO_SEMBRADO=./datos/subida-5mb.mp4 sembrar.js
+
+      - name: Escenarios
+        run: |
+          set -e
+          mkdir -p resumenes
+          for escenario in navegacion reproduccion subidas mixto; do
+            k6 run --summary-export "resumenes/$escenario.json" "$escenario.js"
+          done
+          k6 run --summary-export resumenes/cuota-concurrente.json cuota-concurrente.js
+
+      - name: Registros de los contenedores
+        if: failure()
+        working-directory: tecflix-project/despliegue
+        run: docker compose -f dos-nodos-local.compose.yml logs --no-color --tail 300
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k6-humo
+          path: tecflix-project/pruebas-carga/resumenes
+          if-no-files-found: ignore
+
+  # Solo con tags v2.*: el GitHub Release que se descarga en la revisión (SPEC 24).
+  release:
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    needs: [imagenes, funcionales, carga-humo]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with: { name: user-api-linux-x64, path: binarios/user-api }
+      - uses: actions/download-artifact@v4
+        with: { name: metadata-api-linux-x64, path: binarios/metadata-api }
+      - uses: actions/download-artifact@v4
+        with: { name: streaming-api-linux-x64, path: binarios/streaming-api }
+
+      - name: Empaquetar
+        run: |
+          set -euo pipefail
+          mkdir -p paquetes
+          for api in user-api metadata-api streaming-api; do
+            chmod +x binarios/$api/*
+            tar -czf "paquetes/tecflix-$api-$GITHUB_REF_NAME-linux-x64.tar.gz" -C binarios/$api .
+          done
+          tar -czf "paquetes/tecflix-despliegue-$GITHUB_REF_NAME.tar.gz" -C tecflix-project despliegue
+
+      - name: Crear el release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > notas.md <<NOTAS
+          Tecflix $GITHUB_REF_NAME (commit $GITHUB_SHA).
+
+          **Imágenes** (GHCR): \`ghcr.io/isaacar12/tecflix-<componente>:$GITHUB_REF_NAME\`
+          (también con la etiqueta \`$GITHUB_SHA\`), para user-api, metadata-api, streaming-api y web-app.
+
+          **Ejecución en la revisión** (SPEC 24): en A, B y C descargar y descomprimir
+          \`tecflix-despliegue-$GITHUB_REF_NAME.tar.gz\`, completar \`nodo-a.env\`, \`nodo-b.env\` o
+          \`web.env\` (a partir de los \`.ejemplo\`, con \`VERSION=$GITHUB_REF_NAME\`) y ejecutar
+          \`docker compose -f nodo.compose.yml --env-file nodo-a.env up -d\`. Ver \`despliegue/README.md\`.
+          NOTAS
+          gh release create "$GITHUB_REF_NAME" paquetes/* --title "Tecflix $GITHUB_REF_NAME" --notes-file notas.md --verify-tag

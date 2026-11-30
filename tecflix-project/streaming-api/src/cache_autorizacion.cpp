@@ -97,4 +97,26 @@ void ClienteMetadataConCache::eliminar(const std::string& id) {
     cache_.invalidarVideo(id);
 }
 
+std::optional<InfoVideo> ClienteMetadataConCache::obtenerInterno(const std::string& id) {
+    return interno_.obtenerInterno(id);
+}
+
+std::vector<InfoVideo> ClienteMetadataConCache::listarInternos(const FiltroVideos& filtro) {
+    return interno_.listarInternos(filtro);
+}
+
+void ClienteMetadataConCache::cambiarNodo(const std::string& id, const std::string& nodo, bool agregar) {
+    interno_.cambiarNodo(id, nodo, agregar);
+    cache_.invalidarVideo(id);  // `nodos` decide si se lee desde el par (19.2)
+}
+
+void ClienteMetadataConCache::latido(const std::string& id, const std::string& nodo) { interno_.latido(id, nodo); }
+
+bool ClienteMetadataConCache::marcarInterrumpido(const std::string& id, int64_t latidoAntesMs,
+                                                 const std::string& mensaje) {
+    const bool marcado = interno_.marcarInterrumpido(id, latidoAntesMs, mensaje);
+    cache_.invalidarVideo(id);
+    return marcado;
+}
+
 }  // namespace tecflix::streaming

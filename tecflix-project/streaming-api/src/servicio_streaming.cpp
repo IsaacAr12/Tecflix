@@ -1,7 +1,10 @@
 #include "servicio_streaming.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <iostream>
+#include <mutex>
+#include <thread>
 
 #include "opentelemetry/trace/scope.h"
 
@@ -73,6 +76,7 @@ ServicioStreaming::ServicioStreaming(GestorAlmacenamiento& almacenamiento, IClie
       transcodificador_(transcodificador),
       pool_(pool),
       maximoBytesSubida_(maximoBytesSubida),
+      lecturasDesdePar_("lecturas_desde_par_total", "Archivos servidos leyéndolos del par (SPEC 19.2)"),
       duracionTranscodificacion_("transcodificacion_duracion_seg", "Duración de cada transcodificación", "s"),
       enCola_("transcodificaciones_en_cola", "Transcodificaciones en espera o en ejecución"),
       compensacionesFallidas_("compensaciones_fallidas_total",
@@ -114,6 +118,7 @@ std::string ServicioStreaming::completarSubida(uint32_t usuarioId, SubidaEnCurso
         if (datos.tema) registro["tema"] = *datos.tema;
         if (datos.etiquetas) registro["etiquetas"] = *datos.etiquetas;
         if (datos.visibilidad) registro["visibilidad"] = *datos.visibilidad;
+        if (esV2()) registro["nodo_procesando"] = nodo_.nodo;  // SPEC 18
         id = metadata_.crear(registro);
     } catch (...) {
         liberarCuota(usuarioId, bytes, "no se pudo crear la metadata");
@@ -150,15 +155,20 @@ void ServicioStreaming::transcodificar(const std::string& id, uint32_t autorId, 
     const auto inicio = std::chrono::steady_clock::now();
 
     try {
-        const ResultadoTranscodificacion resultado =
-            transcodificador_.transcodificar(original, almacenamiento_.carpetaVideo(id));
+        const ResultadoTranscodificacion resultado = transcodificarConLatido(id, original);
         std::error_code ignorado;
         fs::remove(original, ignorado);
         try {
-            metadata_.actualizarProcesamiento(id, {{"estado", "listo"},
-                                                   {"duracion_seg", resultado.duracionSeg},
-                                                   {"ruta_manifest", "videos/" + id + "/manifest.mpd"},
-                                                   {"tamano_bytes", almacenamiento_.tamanoCarpeta(id)}});
+            nlohmann::json listo = {{"estado", "listo"},
+                                    {"duracion_seg", resultado.duracionSeg},
+                                    {"ruta_manifest", "videos/" + id + "/manifest.mpd"},
+                                    {"tamano_bytes", almacenamiento_.tamanoCarpeta(id)}};
+            if (esV2()) listo["agregar_nodo"] = nodo_.nodo;  // SPEC 19.1, paso 1
+            metadata_.actualizarProcesamiento(id, listo);
+            // Paso 2: el par copia el paquete. Si el aviso se pierde, lo recupera la reconciliación.
+            if (esV2() && !nodo_.clientePar->avisarReplicar(id)) {
+                std::cerr << "[streaming-api] el par no recibió el aviso de copia de " << id << "\n";
+            }
         } catch (const std::exception& e) {
             registrarCompensacionFallida("no se pudo marcar como listo el video " + id + ": " + e.what());
             span->SetStatus(api_trace::StatusCode::kError, e.what());
@@ -186,16 +196,64 @@ void ServicioStreaming::transcodificar(const std::string& id, uint32_t autorId, 
     span->End();
 }
 
-fs::path ServicioStreaming::archivoParaReproducir(const std::string& id, const std::string& nombre,
-                                                  uint32_t usuarioId) {
+ResultadoTranscodificacion ServicioStreaming::transcodificarConLatido(const std::string& id, const fs::path& original) {
+    if (!esV2()) return transcodificador_.transcodificar(original, almacenamiento_.carpetaVideo(id));
+    // SPEC 19.4, paso 3: mientras transcodifica, un latido cada 30 s indica que este nodo sigue vivo.
+    std::mutex mutex;
+    std::condition_variable termino;
+    bool listo = false;
+    std::thread latidos([&] {
+        std::unique_lock<std::mutex> candado(mutex);
+        while (!termino.wait_for(candado, nodo_.periodoLatido, [&] { return listo; })) {
+            candado.unlock();
+            try {
+                metadata_.latido(id, nodo_.nodo);
+            } catch (const std::exception& e) {
+                std::cerr << "[streaming-api] no se pudo enviar el latido de " << id << ": " << e.what() << "\n";
+            }
+            candado.lock();
+        }
+    });
+    auto terminar = [&] {
+        {
+            const std::lock_guard<std::mutex> candado(mutex);
+            listo = true;
+        }
+        termino.notify_all();
+        latidos.join();
+    };
+    try {
+        ResultadoTranscodificacion resultado = transcodificador_.transcodificar(original, almacenamiento_.carpetaVideo(id));
+        terminar();
+        return resultado;
+    } catch (...) {
+        terminar();
+        throw;
+    }
+}
+
+ArchivoReproduccion ServicioStreaming::reproducir(const std::string& id, const std::string& nombre, uint32_t usuarioId) {
     const fs::path ruta = almacenamiento_.rutaArchivo(id, nombre);  // valida id y nombre
     const std::optional<InfoVideo> video = metadata_.obtener(id, usuarioId);
     if (!video) throw ErrorApi(TipoError::NoEncontrado, "El video no existe");
     if (video->estado != "listo") {
         throw ErrorApi(TipoError::Conflicto, "El video todavía no está listo para reproducirse");
     }
-    if (!fs::is_regular_file(ruta)) throw ErrorApi(TipoError::NoEncontrado, "Archivo no encontrado");
-    return ruta;
+    if (fs::is_regular_file(ruta)) return {ruta, std::nullopt};
+    // SPEC 19.2: listo pero el paquete todavía no llegó a este nodo.
+    if (!esV2() || almacenamiento_.existeCarpeta(id)) throw ErrorApi(TipoError::NoEncontrado, "Archivo no encontrado");
+    if (!video->estaEn(nodo_.par)) throw PaqueteNoDisponible();
+    std::optional<std::string> contenido = nodo_.clientePar->leerArchivo(id, nombre);
+    if (!contenido) throw PaqueteNoDisponible();
+    lecturasDesdePar_.sumar();
+    return {ruta, std::move(contenido)};
+}
+
+fs::path ServicioStreaming::archivoParaReproducir(const std::string& id, const std::string& nombre,
+                                                  uint32_t usuarioId) {
+    ArchivoReproduccion archivo = reproducir(id, nombre, usuarioId);
+    if (archivo.contenidoDelPar) throw PaqueteNoDisponible();
+    return archivo.ruta;
 }
 
 void ServicioStreaming::eliminar(const std::string& id, uint32_t usuarioId) {
@@ -213,6 +271,10 @@ void ServicioStreaming::eliminar(const std::string& id, uint32_t usuarioId) {
         almacenamiento_.eliminarVideo(id);
     } catch (const std::exception& e) {
         registrarCompensacionFallida("no se pudieron borrar los archivos de " + id + ": " + e.what());
+    }
+    // SPEC 19.3: el par borra su copia. Si no responde, su reconciliación la borra después.
+    if (esV2() && !nodo_.clientePar->eliminar(id)) {
+        std::cerr << "[streaming-api] el par no confirmó el borrado de " << id << "\n";
     }
     // Si el video terminó en "error", su cuota ya se liberó cuando falló la transcodificación.
     if (video->estado == "listo") liberarCuota(usuarioId, video->tamanoOriginalBytes, "eliminación del video");

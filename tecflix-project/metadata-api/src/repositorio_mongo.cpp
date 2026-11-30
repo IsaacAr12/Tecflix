@@ -124,6 +124,14 @@ bsoncxx::document::value RepositorioMongo::aDocumento(const VideoMetadata& video
                      kvp("autor_nombre", video.autorNombre),
                      kvp("fecha_carga", bsoncxx::types::b_date{std::chrono::milliseconds{video.fechaCargaMs}}),
                      kvp("tamano_original_bytes", video.tamanoOriginalBytes));
+    // V2.0 (SPEC 18).
+    bsoncxx::builder::basic::array nodos;
+    for (const auto& nodo : video.nodos) nodos.append(nodo);
+    documento.append(kvp("nodos", nodos), kvp("nodo_procesando", video.nodoProcesando));
+    if (video.latidoProcesamientoMs > 0) {
+        documento.append(kvp("latido_procesamiento",
+                             bsoncxx::types::b_date{std::chrono::milliseconds{video.latidoProcesamientoMs}}));
+    }
     return documento.extract();
 }
 
@@ -154,6 +162,15 @@ VideoMetadata RepositorioMongo::desdeDocumento(bsoncxx::document::view documento
     video.rutaManifest = leerTexto(documento, "ruta_manifest");
     video.tamanoOriginalBytes = leerEntero(documento, "tamano_original_bytes");
     video.tamanoBytes = leerEntero(documento, "tamano_bytes");
+    if (auto nodos = documento["nodos"]; nodos && nodos.type() == bsoncxx::type::k_array) {
+        for (const auto& nodo : nodos.get_array().value) {
+            if (nodo.type() == bsoncxx::type::k_string) video.nodos.emplace_back(nodo.get_string().value);
+        }
+    }
+    video.nodoProcesando = leerTexto(documento, "nodo_procesando");
+    if (auto latido = documento["latido_procesamiento"]; latido && latido.type() == bsoncxx::type::k_date) {
+        video.latidoProcesamientoMs = latido.get_date().to_int64();
+    }
     return video;
 }
 
@@ -175,6 +192,8 @@ void RepositorioMongo::asegurarIndices(bool indicesListadoV2) {
         coleccion.create_index(make_document(kvp("autor_id", 1)));
         coleccion.create_index(make_document(kvp("visibilidad", 1), kvp("estado", 1)));
         coleccion.create_index(make_document(kvp("fecha_carga", -1)));
+        // V2.0: consultas de la reconciliación de Streaming (SPEC 19.4).
+        coleccion.create_index(make_document(kvp("estado", 1), kvp("latido_procesamiento", 1)));
         coleccion.create_index(make_document(kvp("titulo", 1)), conCollation.view());
         coleccion.create_index(make_document(kvp("autor_nombre", 1)), conCollation.view());
 
@@ -286,6 +305,69 @@ bool RepositorioMongo::eliminar(const std::string& id) {
         auto cliente = pool_->acquire();
         auto resultado = (*cliente)[baseDatos_][kColeccion].delete_one(make_document(kvp("_id", bsoncxx::oid{id})));
         return resultado && resultado->deleted_count() > 0;
+    });
+}
+
+std::vector<VideoMetadata> RepositorioMongo::listarInternos(const FiltroInterno& filtro) {
+    return medir("listar_internos", [&] {
+        auto cliente = pool_->acquire();
+        bsoncxx::builder::basic::document condiciones;
+        if (filtro.estado) condiciones.append(kvp("estado", aTexto(*filtro.estado)));
+        if (!filtro.faltaNodo.empty()) condiciones.append(kvp("nodos", make_document(kvp("$ne", filtro.faltaNodo))));
+        if (filtro.latidoAntesMs) {
+            condiciones.append(kvp("latido_procesamiento",
+                                   make_document(kvp("$lt", bsoncxx::types::b_date{std::chrono::milliseconds{
+                                                                *filtro.latidoAntesMs}}))));
+        }
+        mongocxx::options::find opciones;
+        opciones.sort(make_document(kvp("_id", 1)));
+        opciones.skip(static_cast<int64_t>(filtro.pagina - 1) * filtro.limite);
+        opciones.limit(filtro.limite);
+        std::vector<VideoMetadata> videos;
+        for (const auto& documento : (*cliente)[baseDatos_][kColeccion].find(condiciones.view(), opciones)) {
+            videos.push_back(desdeDocumento(documento));
+        }
+        return videos;
+    });
+}
+
+bool RepositorioMongo::cambiarNodo(const std::string& id, const std::string& nodo, bool agregar) {
+    if (!idValido(id)) return false;
+    return medir(agregar ? "agregar_nodo" : "quitar_nodo", [&] {
+        auto cliente = pool_->acquire();
+        auto resultado = (*cliente)[baseDatos_][kColeccion].update_one(
+            make_document(kvp("_id", bsoncxx::oid{id})),
+            make_document(kvp(std::string(agregar ? "$addToSet" : "$pull"), make_document(kvp("nodos", nodo)))));
+        return resultado && resultado->matched_count() > 0;
+    });
+}
+
+bool RepositorioMongo::registrarLatido(const std::string& id, const std::string& nodo) {
+    if (!idValido(id)) return false;
+    return medir("latido", [&] {
+        auto cliente = pool_->acquire();
+        bsoncxx::builder::basic::document cambio;
+        // Hora del servidor de MongoDB: no importa el desfase de los relojes de A y B.
+        cambio.append(kvp("$currentDate", make_document(kvp("latido_procesamiento", true))));
+        if (!nodo.empty()) cambio.append(kvp("$set", make_document(kvp("nodo_procesando", nodo))));
+        auto resultado = (*cliente)[baseDatos_][kColeccion].update_one(make_document(kvp("_id", bsoncxx::oid{id})),
+                                                                       cambio.view());
+        return resultado && resultado->matched_count() > 0;
+    });
+}
+
+bool RepositorioMongo::marcarInterrumpido(const std::string& id, int64_t latidoAntesMs, const std::string& mensaje) {
+    if (!idValido(id)) return false;
+    return medir("marcar_interrumpido", [&] {
+        auto cliente = pool_->acquire();
+        // Condicional y atómico (SPEC 18): si otra instancia ya lo pasó a error, no coincide.
+        auto filtro = make_document(
+            kvp("_id", bsoncxx::oid{id}), kvp("estado", "procesando"),
+            kvp("latido_procesamiento",
+                make_document(kvp("$lt", bsoncxx::types::b_date{std::chrono::milliseconds{latidoAntesMs}}))));
+        auto resultado = (*cliente)[baseDatos_][kColeccion].update_one(
+            filtro.view(), make_document(kvp("$set", make_document(kvp("estado", "error"), kvp("mensaje_error", mensaje)))));
+        return resultado && resultado->modified_count() > 0;
     });
 }
 

@@ -4,6 +4,7 @@
 #include <httplib.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "servicio_usuarios.hpp"
@@ -19,13 +20,20 @@ namespace tecflix::usuarios {
 //   PUT    /usuarios/{id}            X-Usuario-Id propio
 //   DELETE /usuarios/{id}            X-Usuario-Id propio
 //   GET    /usuarios/{id}/cuota      X-Usuario-Id propio, o interno
-//   POST   /usuarios/{id}/uso        interno
+//   POST   /usuarios/{id}/uso        interno (V2.0: X-Id-Operacion opcional, SPEC 17.6)
+//   GET    /salud/escritura          sin autenticación, para HAProxy (SPEC 17.7)
+//   POST   /interno/replicacion      interno (SPEC 17.3)
+//   GET    /interno/instantanea      interno (SPEC 17.4)
 //
 // En cada ruta con {id} el orden es: formato del id (400), identidad (401), permiso (403) y
 // existencia (404).
 class ControladorUsuarios {
 public:
-    ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno);
+    // puedeEscribir: para /salud/escritura; vacío = siempre 200 (una sola instancia, V1.0).
+    // alTerminarInstantanea: se llama cuando terminó de enviarse una instantánea (true si llegó entera).
+    ControladorUsuarios(ServicioUsuarios& servicio, std::string tokenInterno,
+                        std::function<bool()> puedeEscribir = {},
+                        std::function<void(bool)> alTerminarInstantanea = {});
 
     void registrarRutas(httplib::Server& servidor);
 
@@ -38,6 +46,8 @@ private:
 
     ServicioUsuarios& servicio_;
     std::string tokenInterno_;
+    std::function<bool()> puedeEscribir_;
+    std::function<void(bool)> alTerminarInstantanea_;
 };
 
 }  // namespace tecflix::usuarios

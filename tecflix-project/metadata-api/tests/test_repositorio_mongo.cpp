@@ -3,6 +3,7 @@
 // se levanta MongoDB como servicio.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <mongocxx/client.hpp>
 #include <mongocxx/instance.hpp>
@@ -11,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "mock_repositorio_metadata.hpp"
 #include "repositorio_mongo.hpp"
 #include "servicio_metadata.hpp"
 #include "tecflix/configuracion.hpp"
@@ -211,4 +213,61 @@ TEST_F(RepositorioMongoTest, ServicioSobreMongo) {
         {{"titulo", "t"}, {"autor_id", 9}, {"autor_nombre", "n"}, {"tamano_original_bytes", 200}});
     EXPECT_EQ(servicio.obtener(video.id, 9).titulo, "t");
     EXPECT_THROW(servicio.obtener(video.id, 8), ErrorApi);  // privado y en proceso
+}
+
+// --- V2.0 (SPEC 18) ---
+
+TEST(RepositorioMongoV2SinServidor, IdsInvalidosNoConsultan) {
+    instanciaMongo();
+    RepositorioMongo repositorio("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=100", "x");
+    EXPECT_FALSE(repositorio.cambiarNodo("no-es-un-oid", "A", true));
+    EXPECT_FALSE(repositorio.registrarLatido("no-es-un-oid", "A"));
+    EXPECT_FALSE(repositorio.marcarInterrumpido("no-es-un-oid", 1, "x"));
+    EXPECT_THROW(repositorio.listarInternos(FiltroInterno{}), ErrorApi);
+}
+
+TEST(RepositorioMongoV2, NodosLatidoYMarcaCondicional) {
+    instanciaMongo();
+    const std::string uri = leerEntorno("TECFLIX_URI_MONGO_PRUEBAS", "");
+    if (uri.empty()) GTEST_SKIP() << "Definir TECFLIX_URI_MONGO_PRUEBAS para probar contra MongoDB";
+    RepositorioMongo repositorio(uri, "tecflix_pruebas_v2");
+    repositorio.asegurarIndices();
+
+    VideoMetadata video = videoDePrueba(7, Visibilidad::Publico, EstadoVideo::Procesando);
+    video.nodoProcesando = "A";
+    video.latidoProcesamientoMs = ahoraEnMilisegundos() - 10 * 60 * 1000;  // hace 10 minutos
+    const std::string id = repositorio.crear(video);
+
+    FiltroInterno interrumpidos;
+    interrumpidos.estado = EstadoVideo::Procesando;
+    interrumpidos.latidoAntesMs = ahoraEnMilisegundos() - 5 * 60 * 1000;
+    auto encontrados = repositorio.listarInternos(interrumpidos);
+    EXPECT_TRUE(std::any_of(encontrados.begin(), encontrados.end(), [&](const VideoMetadata& v) { return v.id == id; }));
+
+    // Un latido reciente lo saca de la lista y hace fallar la marca condicional.
+    ASSERT_TRUE(repositorio.registrarLatido(id, "B"));
+    EXPECT_EQ(repositorio.obtenerPorId(id)->nodoProcesando, "B");
+    EXPECT_FALSE(repositorio.marcarInterrumpido(id, ahoraEnMilisegundos() - 5 * 60 * 1000, "x"));
+    // Con un límite en el futuro sí se marca, una sola vez.
+    EXPECT_TRUE(repositorio.marcarInterrumpido(id, ahoraEnMilisegundos() + 60000, "se detuvo"));
+    EXPECT_FALSE(repositorio.marcarInterrumpido(id, ahoraEnMilisegundos() + 60000, "se detuvo"));
+    EXPECT_EQ(repositorio.obtenerPorId(id)->estado, EstadoVideo::Error);
+    EXPECT_EQ(repositorio.obtenerPorId(id)->mensajeError, "se detuvo");
+
+    ASSERT_TRUE(repositorio.cambiarNodo(id, "A", true));
+    ASSERT_TRUE(repositorio.cambiarNodo(id, "A", true));
+    EXPECT_EQ(repositorio.obtenerPorId(id)->nodos, std::vector<std::string>{"A"});
+    FiltroInterno faltaB;
+    faltaB.faltaNodo = "B";
+    encontrados = repositorio.listarInternos(faltaB);
+    EXPECT_TRUE(std::any_of(encontrados.begin(), encontrados.end(), [&](const VideoMetadata& v) { return v.id == id; }));
+    ASSERT_TRUE(repositorio.cambiarNodo(id, "B", true));
+    encontrados = repositorio.listarInternos(faltaB);
+    EXPECT_FALSE(std::any_of(encontrados.begin(), encontrados.end(), [&](const VideoMetadata& v) { return v.id == id; }));
+    ASSERT_TRUE(repositorio.cambiarNodo(id, "A", false));
+    EXPECT_EQ(repositorio.obtenerPorId(id)->nodos, std::vector<std::string>{"B"});
+
+    repositorio.eliminar(id);
+    EXPECT_FALSE(repositorio.cambiarNodo(id, "A", true));
+    EXPECT_FALSE(repositorio.registrarLatido(id, ""));
 }

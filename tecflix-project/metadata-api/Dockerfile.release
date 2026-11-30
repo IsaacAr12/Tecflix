@@ -1,0 +1,10 @@
+# Imagen de ejecución a partir del ejecutable que ya pasó las pruebas en el CI (SPEC 24).
+#   docker build -f metadata-api/Dockerfile.release -t ghcr.io/isaacar12/tecflix-metadata-api:<commit> metadata-api
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libmongoc-1.0-0t64 libprotobuf32t64 libcurl4t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0755 bin/metadata_api /usr/local/bin/metadata_api
+USER nobody
+EXPOSE 8082
+CMD ["metadata_api"]

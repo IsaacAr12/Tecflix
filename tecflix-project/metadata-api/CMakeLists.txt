@@ -40,6 +40,7 @@ if(TECFLIX_PRUEBAS)
         tests/test_servicio_metadata.cpp
         tests/test_controlador_metadata.cpp
         tests/test_repositorio_mongo.cpp
+        tests/test_metadata_v2.cpp
         ${TECFLIX_PRUEBAS_COMMON}
     )
     target_include_directories(metadata_tests PRIVATE tests ${TECFLIX_DIR_PRUEBAS_COMMON})

@@ -72,6 +72,11 @@ public:
     std::optional<InfoVideo> obtener(const std::string& id, uint32_t usuarioId) override;
     void actualizarProcesamiento(const std::string& id, const nlohmann::json& cambios) override;
     void eliminar(const std::string& id) override;
+    std::optional<InfoVideo> obtenerInterno(const std::string& id) override;
+    std::vector<InfoVideo> listarInternos(const FiltroVideos& filtro) override;
+    void cambiarNodo(const std::string& id, const std::string& nodo, bool agregar) override;
+    void latido(const std::string& id, const std::string& nodo) override;
+    bool marcarInterrumpido(const std::string& id, int64_t latidoAntesMs, const std::string& mensaje) override;
 
 private:
     IClienteMetadata& interno_;

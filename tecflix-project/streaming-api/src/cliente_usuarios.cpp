@@ -1,6 +1,9 @@
 #include "cliente_usuarios.hpp"
 
 #include <nlohmann/json.hpp>
+#include <random>
+#include <sstream>
+#include <thread>
 
 namespace tecflix::streaming {
 
@@ -45,10 +48,53 @@ std::string ClienteUsuariosHttp::obtenerNombre(uint32_t usuarioId) {
     return cuerpo["nombre_usuario"].get<std::string>();
 }
 
+std::string ClienteUsuariosHttp::nuevoIdOperacion() {
+    // UUID versión 4 (aleatorio).
+    static thread_local std::mt19937_64 generador{std::random_device{}()};
+    uint64_t alto = generador();
+    uint64_t bajo = generador();
+    alto = (alto & 0xFFFFFFFFFFFF0FFFULL) | 0x0000000000004000ULL;
+    bajo = (bajo & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;
+    std::ostringstream texto;
+    texto << std::hex;
+    texto.fill('0');
+    texto.width(8);
+    texto << (alto >> 32) << '-';
+    texto.width(4);
+    texto << ((alto >> 16) & 0xFFFF) << '-';
+    texto.width(4);
+    texto << (alto & 0xFFFF) << '-';
+    texto.width(4);
+    texto << (bajo >> 48) << '-';
+    texto.width(12);
+    texto << (bajo & 0xFFFFFFFFFFFFULL);
+    return texto.str();
+}
+
 void ClienteUsuariosHttp::registrarUso(uint32_t usuarioId, int64_t deltaBytes) {
+    registrarUso(usuarioId, deltaBytes, nuevoIdOperacion());
+}
+
+void ClienteUsuariosHttp::registrarUso(uint32_t usuarioId, int64_t deltaBytes, const std::string& idOperacion) {
     const std::string ruta = "/usuarios/" + std::to_string(usuarioId) + "/uso";
-    const httplib::Response res = http_.post(ruta, {{"delta_bytes", deltaBytes}});
-    if (res.status != 200 && res.status != 204) throw http_.errorDeRespuesta(res, "registrar uso");
+    const std::chrono::milliseconds esperas[] = {std::chrono::milliseconds(200), std::chrono::milliseconds(400),
+                                                 std::chrono::milliseconds(800)};
+    for (size_t intento = 0;; ++intento) {
+        try {
+            const httplib::Response res =
+                http_.post(ruta, {{"delta_bytes", deltaBytes}}, {{"X-Id-Operacion", idOperacion}});
+            if (res.status == 200 || res.status == 204) return;
+            // 503 (NO_ES_PRIMARIO mientras cambia el líder) o 5xx: no se aplicó o se puede repetir.
+            if (res.status < 500 || intento == 3) throw http_.errorDeRespuesta(res, "registrar uso");
+        } catch (const ErrorApi& e) {
+            if (e.tipo() != TipoError::ServicioNoDisponible || intento == 3) throw;
+        }
+        if (esperar) {
+            esperar(esperas[intento]);
+        } else {
+            std::this_thread::sleep_for(esperas[intento]);
+        }
+    }
 }
 
 }  // namespace tecflix::streaming

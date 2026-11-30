@@ -69,3 +69,29 @@ TEST(UtilidadesHttp, NormalizaRutas) {
     EXPECT_EQ(http::normalizarRuta("/videos/656f1a2b3c4d5e6f7a8b9c0d/seg-0-00001.m4s"), "/videos/:id/:archivo");
     EXPECT_EQ(http::normalizarRuta("//salud/"), "/salud");
 }
+
+TEST(Base64, CodificaYDecodificaConYSinRelleno) {
+    using tecflix::http::codificarBase64;
+    using tecflix::http::decodificarBase64;
+    EXPECT_EQ(codificarBase64(""), "");
+    EXPECT_EQ(codificarBase64("f"), "Zg==");
+    EXPECT_EQ(codificarBase64("fo"), "Zm8=");
+    EXPECT_EQ(codificarBase64("foo"), "Zm9v");
+    EXPECT_EQ(codificarBase64("foobar"), "Zm9vYmFy");
+    std::string binario;
+    for (int i = 0; i < 256; ++i) binario += static_cast<char>(i);
+    std::string vuelta;
+    ASSERT_TRUE(decodificarBase64(codificarBase64(binario), vuelta));
+    EXPECT_EQ(vuelta, binario);
+    ASSERT_TRUE(decodificarBase64("Zm8=", vuelta));
+    EXPECT_EQ(vuelta, "fo");
+}
+
+TEST(Base64, RechazaTextoInvalido) {
+    std::string salida;
+    EXPECT_FALSE(tecflix::http::decodificarBase64("abc", salida));    // largo no múltiplo de 4
+    EXPECT_FALSE(tecflix::http::decodificarBase64("ab$d", salida));   // carácter fuera del alfabeto
+    EXPECT_FALSE(tecflix::http::decodificarBase64("a===", salida));   // demasiado relleno
+    EXPECT_FALSE(tecflix::http::decodificarBase64("Zg==Zg==", salida)); // relleno en medio
+    EXPECT_FALSE(tecflix::http::decodificarBase64("Zg=a", salida));   // dato después del relleno
+}

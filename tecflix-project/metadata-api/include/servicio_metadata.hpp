@@ -38,7 +38,18 @@ public:
     VideoMetadata actualizarDescriptivos(const std::string& id, uint32_t solicitanteId, const nlohmann::json& cambios);
 
     // PATCH /videos/{id} (interno). Lo usa el API de streaming al terminar de transcodificar.
+    // V2.0 (SPEC 18): acepta además agregar_nodo, quitar_nodo, nodo_procesando y latido: true
+    // (con o sin estado), y latido_antes (milisegundos Unix) junto con estado = "error" para el
+    // PATCH condicional de la reconciliación (409 si la condición no se cumple).
     VideoMetadata actualizarProcesamiento(const std::string& id, const nlohmann::json& cambios);
+
+    // GET /videos/{id} de un API sin X-Usuario-Id (SPEC 19.4): sin la regla de visibilidad.
+    VideoMetadata obtenerInterno(const std::string& id);
+
+    // GET /interno/videos (interno, SPEC 18).
+    std::vector<VideoMetadata> listarInternos(const FiltroInterno& filtro);
+
+    static constexpr size_t kLargoMaximoNodo = 20;
 
     // DELETE /videos/{id} (interno).
     void eliminar(const std::string& id);

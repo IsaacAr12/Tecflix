@@ -2,6 +2,8 @@
 # API y un replica set de tres miembros. Solo para el CI (Playwright) y para desarrollo; la
 # revisión usa máquinas reales (nodo.compose.yml y web.compose.yml).
 #   docker compose -f dos-nodos-local.compose.yml up -d --build
+# En el CI (SPEC 24) se usan las imágenes que publicó el job "imagenes", sin compilar:
+#   REGISTRO=ghcr.io/isaacar12 VERSION=<commit> docker compose -f dos-nodos-local.compose.yml up -d --no-build
 # Web: http://localhost:5173 · HAProxy A: 8081-8083 · HAProxy B: 18081-18083 · Aspire: 18888
 # Para simular la caída de una "máquina": docker compose -f ... stop haproxy-a user-api-a ...
 name: tecflix-local
@@ -34,7 +36,7 @@ x-haproxy: &haproxy
     MAXCONN_API: "16"
     ORIGEN_APP_WEB: http://localhost:5173
     AFINIDAD_VIDEO: "${AFINIDAD_VIDEO:-1}"
-    MODO_ACTIVO_PASIVO: "${MODO_ACTIVO_PASIVO:-1}"
+    MODO_ACTIVO_PASIVO: "${MODO_ACTIVO_PASIVO:-0}"
   volumes:
     - ./haproxy:/usr/local/etc/haproxy:ro
 
@@ -54,6 +56,7 @@ services:
 
   user-api-a:
     <<: *api
+    image: ${REGISTRO:-tecflix}/tecflix-user-api:${VERSION:-local}
     build: { context: .., dockerfile: user-api/Dockerfile }
     environment:
       <<: *entorno-comun
@@ -67,6 +70,7 @@ services:
 
   metadata-api-a:
     <<: *api
+    image: ${REGISTRO:-tecflix}/tecflix-metadata-api:${VERSION:-local}
     build: { context: .., dockerfile: metadata-api/Dockerfile }
     environment:
       <<: *entorno-comun
@@ -76,6 +80,7 @@ services:
 
   streaming-api-a:
     <<: *api
+    image: ${REGISTRO:-tecflix}/tecflix-streaming-api:${VERSION:-local}
     build: { context: .., dockerfile: streaming-api/Dockerfile }
     environment:
       <<: *entorno-comun
@@ -94,6 +99,7 @@ services:
 
   user-api-b:
     <<: *api
+    image: ${REGISTRO:-tecflix}/tecflix-user-api:${VERSION:-local}
     build: { context: .., dockerfile: user-api/Dockerfile }
     environment:
       <<: *entorno-comun
@@ -107,6 +113,7 @@ services:
 
   metadata-api-b:
     <<: *api
+    image: ${REGISTRO:-tecflix}/tecflix-metadata-api:${VERSION:-local}
     build: { context: .., dockerfile: metadata-api/Dockerfile }
     environment:
       <<: *entorno-comun
@@ -116,6 +123,7 @@ services:
 
   streaming-api-b:
     <<: *api
+    image: ${REGISTRO:-tecflix}/tecflix-streaming-api:${VERSION:-local}
     build: { context: .., dockerfile: streaming-api/Dockerfile }
     environment:
       <<: *entorno-comun
@@ -154,6 +162,7 @@ services:
   # --- "Máquina" C: la web ----------------------------------------------------------------
   web-app:
     restart: unless-stopped
+    image: ${REGISTRO:-tecflix}/tecflix-web-app:${VERSION:-local}
     build: { context: ../web-app }
     environment:
       URL_API_USUARIOS: http://localhost:8081,http://localhost:18081

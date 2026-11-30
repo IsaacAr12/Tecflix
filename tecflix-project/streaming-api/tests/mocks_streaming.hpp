@@ -20,6 +20,7 @@ public:
     MOCK_METHOD(InfoCuota, obtenerCuota, (uint32_t usuarioId), (override));
     MOCK_METHOD(std::string, obtenerNombre, (uint32_t usuarioId), (override));
     MOCK_METHOD(void, registrarUso, (uint32_t usuarioId, int64_t deltaBytes), (override));
+    MOCK_METHOD(void, registrarUso, (uint32_t usuarioId, int64_t deltaBytes, const std::string& idOperacion), (override));
 };
 
 class MockClienteMetadata : public IClienteMetadata {
@@ -28,6 +29,12 @@ public:
     MOCK_METHOD(std::optional<InfoVideo>, obtener, (const std::string& id, uint32_t usuarioId), (override));
     MOCK_METHOD(void, actualizarProcesamiento, (const std::string& id, const nlohmann::json& cambios), (override));
     MOCK_METHOD(void, eliminar, (const std::string& id), (override));
+    MOCK_METHOD(std::optional<InfoVideo>, obtenerInterno, (const std::string& id), (override));
+    MOCK_METHOD(std::vector<InfoVideo>, listarInternos, (const FiltroVideos& filtro), (override));
+    MOCK_METHOD(void, cambiarNodo, (const std::string& id, const std::string& nodo, bool agregar), (override));
+    MOCK_METHOD(void, latido, (const std::string& id, const std::string& nodo), (override));
+    MOCK_METHOD(bool, marcarInterrumpido, (const std::string& id, int64_t latidoAntesMs, const std::string& mensaje),
+                (override));
 };
 
 class MockTranscodificador : public ITranscodificador {

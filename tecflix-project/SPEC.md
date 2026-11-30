@@ -688,7 +688,7 @@ Todos los puertos de esta tabla deben estar abiertos en el firewall de cada máq
 | `IP_NODO_A`, `IP_NODO_B`, `IP_NODO_C`, `IP_PAR` | `nodo.compose.yml` | IP de cada máquina y de la otra máquina de APIs. Con ellas se arman `URI_MONGO`, las listas `URL_API_*` y las variables de HAProxy |
 | `USUARIOS_A/B`, `METADATA_A/B`, `STREAMING_A/B` | HAProxy | `host:puerto` de cada instancia (`<ip>:908x` en máquinas reales; nombres de contenedor en `dos-nodos-local`) |
 | `MAXCONN_API` | HAProxy | Peticiones simultáneas por instancia; igual a `HILOS_HTTP` (15.1, O5) |
-| `MODO_ACTIVO_PASIVO` | HAProxy | Temporal, ver 15.4. `1` = Usuarios y Streaming solo en A, B de respaldo |
+| `MODO_ACTIVO_PASIVO` | HAProxy | Ver 15.4. `0` (normal) = activo/activo; `1` = Usuarios y Streaming solo en A, B de respaldo |
 | `URL_PAR_USUARIOS` | Usuarios | URL **directa** de la otra instancia de Usuarios (`http://<ip-par>:9081`), sin pasar por HAProxy. Solo para replicación |
 | `URL_PAR_STREAMING` | Streaming | URL directa de la otra instancia de Streaming (`http://<ip-par>:9083`). Solo para copiar paquetes DASH |
 | `URI_MONGO` | Metadata y Usuarios | Ahora incluye los tres miembros: `mongodb://<ip-a>:27017,<ip-b>:27017,<ip-c>:27017/?replicaSet=rs-tecflix&w=majority&readConcernLevel=majority&retryWrites=true` |

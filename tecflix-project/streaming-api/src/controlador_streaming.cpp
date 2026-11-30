@@ -156,13 +156,26 @@ void ControladorStreaming::subir(const httplib::Request& req, httplib::Response&
 
 void ControladorStreaming::servirArchivo(const httplib::Request& req, httplib::Response& res) {
     const std::string nombre = req.matches[2];
-    const std::filesystem::path ruta =
-        servicio_.archivoParaReproducir(req.matches[1], nombre, http::usuarioSolicitante(req));
-    res.set_file_content(ruta.string(), tipoContenido(nombre));
+    ArchivoReproduccion archivo;
+    try {
+        archivo = servicio_.reproducir(req.matches[1], nombre, http::usuarioSolicitante(req));
+    } catch (const PaqueteNoDisponible& e) {
+        // SPEC 19.2: 503 para que el reproductor reintente con el otro HAProxy.
+        http::responderJson(res, 503, {{"error", {{"codigo", "SERVICIO_NO_DISPONIBLE"}, {"mensaje", e.what()}}}});
+        return;
+    }
+    uint64_t tamano = 0;
+    if (archivo.contenidoDelPar) {
+        tamano = archivo.contenidoDelPar->size();
+        res.set_content(std::move(*archivo.contenidoDelPar), tipoContenido(nombre));
+    } else {
+        res.set_file_content(archivo.ruta.string(), tipoContenido(nombre));
+        tamano = std::filesystem::file_size(archivo.ruta);
+    }
     // Un paquete DASH publicado no cambia; "private" porque el acceso depende del usuario.
     res.set_header("Cache-Control", "private, max-age=3600");
     if (nombre != "manifest.mpd") segmentosServidos_.sumar();
-    bytesServidos_.sumar(bytesEnviados(req, std::filesystem::file_size(ruta)));
+    bytesServidos_.sumar(bytesEnviados(req, tamano));
 }
 
 }  // namespace tecflix::streaming

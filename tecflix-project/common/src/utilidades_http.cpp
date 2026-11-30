@@ -105,4 +105,69 @@ bool comprimirGzip(const std::string& datos, std::string& salida) {
     return resultado == Z_STREAM_END;
 }
 
+namespace {
+constexpr char kAlfabetoBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+int valorBase64(char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+}  // namespace
+
+std::string codificarBase64(const std::string& datos) {
+    std::string salida;
+    salida.reserve((datos.size() + 2) / 3 * 4);
+    size_t i = 0;
+    for (; i + 2 < datos.size(); i += 3) {
+        const uint32_t n = (static_cast<uint8_t>(datos[i]) << 16) | (static_cast<uint8_t>(datos[i + 1]) << 8) |
+                           static_cast<uint8_t>(datos[i + 2]);
+        salida += kAlfabetoBase64[(n >> 18) & 63];
+        salida += kAlfabetoBase64[(n >> 12) & 63];
+        salida += kAlfabetoBase64[(n >> 6) & 63];
+        salida += kAlfabetoBase64[n & 63];
+    }
+    const size_t resto = datos.size() - i;
+    if (resto > 0) {
+        uint32_t n = static_cast<uint8_t>(datos[i]) << 16;
+        if (resto == 2) n |= static_cast<uint8_t>(datos[i + 1]) << 8;
+        salida += kAlfabetoBase64[(n >> 18) & 63];
+        salida += kAlfabetoBase64[(n >> 12) & 63];
+        salida += resto == 2 ? kAlfabetoBase64[(n >> 6) & 63] : '=';
+        salida += '=';
+    }
+    return salida;
+}
+
+bool decodificarBase64(const std::string& texto, std::string& salida) {
+    if (texto.size() % 4 != 0) return false;
+    salida.clear();
+    salida.reserve(texto.size() / 4 * 3);
+    for (size_t i = 0; i < texto.size(); i += 4) {
+        int v[4];
+        int relleno = 0;
+        for (int j = 0; j < 4; ++j) {
+            const char c = texto[i + j];
+            if (c == '=') {
+                // El relleno solo puede ir al final y en las dos últimas posiciones.
+                if (i + 4 != texto.size() || j < 2) return false;
+                v[j] = 0;
+                ++relleno;
+            } else {
+                if (relleno > 0) return false;
+                v[j] = valorBase64(c);
+                if (v[j] < 0) return false;
+            }
+        }
+        const uint32_t n = (v[0] << 18) | (v[1] << 12) | (v[2] << 6) | v[3];
+        salida += static_cast<char>((n >> 16) & 0xFF);
+        if (relleno < 2) salida += static_cast<char>((n >> 8) & 0xFF);
+        if (relleno < 1) salida += static_cast<char>(n & 0xFF);
+    }
+    return true;
+}
+
 }  // namespace tecflix::http

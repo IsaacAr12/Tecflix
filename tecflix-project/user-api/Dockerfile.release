@@ -1,0 +1,15 @@
+# Imagen de ejecución a partir del ejecutable que ya pasó las pruebas en el CI (SPEC 24).
+# El job "imagenes" descarga el artifact user-api-linux-x64 en user-api/bin/ y ejecuta:
+#   docker build -f user-api/Dockerfile.release -t ghcr.io/isaacar12/tecflix-user-api:<commit> user-api
+# El ejecutable se compila en ubuntu-24.04: la imagen usa la misma versión de las bibliotecas.
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libmongoc-1.0-0t64 libssl3t64 libprotobuf32t64 libcurl4t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /datos/usuarios && chown nobody /datos/usuarios
+COPY --chmod=0755 bin/user_api /usr/local/bin/user_api
+USER nobody
+ENV DIR_DATOS_USUARIOS=/datos/usuarios
+VOLUME /datos/usuarios
+EXPOSE 8081
+CMD ["user_api"]

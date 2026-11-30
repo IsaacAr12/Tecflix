@@ -107,5 +107,36 @@ sum(rate(btree_lecturas_disco_total{operacion="buscar"}[5m])) / sum(rate(btree_b
 histogram_quantile(0.95, sum by (le) (rate(mongo_consulta_duracion_ms_bucket{operacion="listar"}[5m])))
 ```
 
-Las métricas de liderazgo y replicación (`liderazgo_*`, `replicacion_*`, `paquetes_*`,
-`reconciliacion_*`) llegan con las secciones 17 y 19.
+### Liderazgo y replicación (secciones 17 y 19)
+
+```promql
+# Quién es el primario del API de Usuarios en cada momento (1 = primario)
+max by (instance) (liderazgo_es_primario)
+
+# Época del liderazgo y cambios de líder (la prueba de failover mide cuándo sube)
+max by (instance) (liderazgo_epoca)
+sum by (instance) (increase(liderazgo_cambios_total[10m]))
+
+# Costo de replicar cada escritura de usuarios en el par (p95, ms)
+histogram_quantile(0.95, sum by (le, instance) (rate(replicacion_usuarios_duracion_ms_bucket[5m])))
+
+# Réplicas que salieron de al_dia y reintentos de /uso reconocidos por X-Id-Operacion
+sum by (instance) (increase(replicacion_usuarios_fallos_total[10m]))
+sum by (instance) (rate(operaciones_repetidas_total[5m]))
+
+# Copia de videos entre nodos: copias hechas, duración y cola pendiente
+sum by (instance) (increase(paquetes_replicados_total[10m]))
+rate(replicacion_paquetes_duracion_seg_sum[5m]) / rate(replicacion_paquetes_duracion_seg_count[5m])
+max by (instance) (replicaciones_paquetes_pendientes)
+
+# Segmentos servidos leyéndolos del par mientras llega la copia (19.2)
+sum by (instance) (rate(lecturas_desde_par_total[1m]))
+
+# Acciones de la reconciliación por tipo (copia, huerfano, interrumpido, temporal)
+sum by (instance, accion) (increase(reconciliacion_acciones_total[1h]))
+```
+
+Qué buscar en la prueba de failover (SPEC 23.6): al apagar una máquina, `liderazgo_es_primario`
+pasa al otro nodo y `liderazgo_epoca` sube en uno; `replicacion_usuarios_fallos_total` sube una
+vez (la réplica sale de `al_dia`); al volver la máquina, `reconciliacion_acciones_total{accion="copia"}`
+y `paquetes_replicados_total` muestran los videos que se puso al día.

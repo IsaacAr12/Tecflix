@@ -8,7 +8,10 @@
 #include <string>
 
 #include "hasher_clave.hpp"
+#include "replicador.hpp"
 #include "repositorio_usuarios.hpp"
+#include "tabla_operaciones.hpp"
+#include "tecflix/telemetria.hpp"
 #include "usuario.hpp"
 
 namespace tecflix::usuarios {
@@ -61,12 +64,31 @@ public:
     // lanza CuotaExcedida (413) sin cambiar nada si la reserva no cabe. El uso no baja de 0.
     Usuario registrarUso(uint32_t id, int64_t deltaBytes);
 
+    // V2.0 (SPEC 17.6): igual que registrarUso, pero si idOperacion ya se aplicó devuelve la misma
+    // respuesta (la cuota en JSON) sin volver a sumar. Con idOperacion vacío no se recuerda.
+    nlohmann::json registrarUsoIdempotente(uint32_t id, int64_t deltaBytes, const std::string& idOperacion);
+
+    // V2.0 (SPEC 17): con un replicador, cada escritura verifica el lease y se replica en el par
+    // antes de responder. Sin él (desarrollo con una sola instancia) se comporta como la V1.0.
+    void configurarReplicacion(Replicador* replicador) { replicador_ = replicador; }
+    TablaOperaciones& operaciones() { return operaciones_; }
+
+    // GET /interno/instantanea (17.4): con el mutex tomado, para que ninguna escritura quede a medias.
+    std::string generarInstantanea();
+    // POST /interno/replicacion (17.3).
+    Replicador::Resultado aplicarReplicacion(const nlohmann::json& mensaje);
+
     bool almacenamientoDisponible();
 
     static int64_t relojDelSistema();
 
 private:
     static void autorizarPropio(uint32_t id, const Solicitante& solicitante);
+    // Asumen el mutex tomado.
+    void verificarPuedeEscribir();
+    void replicar(const Usuario& usuario, const std::string& idOperacion = "", const nlohmann::json& respuesta = {});
+    Usuario aplicarUso(uint32_t id, int64_t deltaBytes);
+    Replicador& replicadorObligatorio();
 
     IRepositorioUsuarios& repositorio_;
     IHasherClave& hasher_;
@@ -76,6 +98,9 @@ private:
     // que el de uno real, para que el tiempo de respuesta no revele qué usuarios existen.
     CredencialesClave credencialesFalsas_;
     std::mutex mutex_;
+    Replicador* replicador_ = nullptr;
+    TablaOperaciones operaciones_;
+    Contador operacionesRepetidas_;
 };
 
 }  // namespace tecflix::usuarios

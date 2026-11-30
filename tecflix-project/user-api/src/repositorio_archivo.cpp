@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <string>
 
 namespace tecflix::usuarios {
 
@@ -23,7 +24,9 @@ fs::path prepararDirectorio(const std::string& directorio) {
 
 RepositorioArchivo::RepositorioArchivo(const std::string& directorio, size_t capacidadCacheBTree)
     : rutaDatos_((prepararDirectorio(directorio) / "usuarios.dat").string()),
-      indice_((fs::path(directorio) / "indice.idx").string(), capacidadCacheBTree) {
+      rutaIndice_((fs::path(directorio) / "indice.idx").string()),
+      capacidadCacheBTree_(capacidadCacheBTree),
+      indice_(std::make_unique<BTreeIndex>(rutaIndice_, capacidadCacheBTree)) {
     abrirArchivoDatos();
     recorrerRegistros();
 }
@@ -81,9 +84,9 @@ void RepositorioArchivo::recorrerRegistros() {
         const Usuario usuario = desdeRegistro(leerRegistro(posicion));
         siguienteId_ = std::max<uint64_t>(siguienteId_, static_cast<uint64_t>(usuario.id) + 1);
         // El registro se escribe antes que el índice: si falta, se vuelve a insertar.
-        const std::optional<uint64_t> indexado = indice_.buscar(usuario.id);
+        const std::optional<uint64_t> indexado = indice_->buscar(usuario.id);
         if (!indexado) {
-            indice_.insertar(usuario.id, posicion);
+            indice_->insertar(usuario.id, posicion);
             ++registrosRecuperados_;
         } else if (*indexado != posicion) {
             // Pasa, por ejemplo, si se borró usuarios.dat pero no indice.idx. Seguir devolvería
@@ -141,7 +144,7 @@ void RepositorioArchivo::quitarDeTablas(const Usuario& usuario) {
 }
 
 std::optional<Usuario> RepositorioArchivo::buscarPorId(uint32_t id) {
-    const std::optional<uint64_t> posicion = indice_.buscar(id);
+    const std::optional<uint64_t> posicion = indice_->buscar(id);
     if (!posicion) return std::nullopt;
     Usuario usuario = desdeRegistro(leerRegistro(*posicion));
     if (!usuario.activo) return std::nullopt;
@@ -166,7 +169,7 @@ Usuario RepositorioArchivo::crear(const Usuario& usuario) {
 
     // Primero el registro y después el índice (SPEC 11.7): si cae entre los dos, el arranque repara.
     const uint64_t posicion = anexarRegistro(aRegistro(nuevo));
-    if (!indice_.insertar(nuevo.id, posicion)) {
+    if (!indice_->insertar(nuevo.id, posicion)) {
         throw ErrorAlmacenamiento("El id " + std::to_string(nuevo.id) + " ya estaba en indice.idx");
     }
     agregarATablas(nuevo);
@@ -190,7 +193,7 @@ std::optional<Usuario> RepositorioArchivo::obtenerPorEmail(const std::string& em
 
 bool RepositorioArchivo::actualizar(const Usuario& usuario) {
     const std::lock_guard<std::mutex> candado(mutex_);
-    const std::optional<uint64_t> posicion = indice_.buscar(usuario.id);
+    const std::optional<uint64_t> posicion = indice_->buscar(usuario.id);
     if (!posicion) return false;
     const Usuario anterior = desdeRegistro(leerRegistro(*posicion));
     if (!anterior.activo) return false;
@@ -204,7 +207,61 @@ bool RepositorioArchivo::actualizar(const Usuario& usuario) {
 
 bool RepositorioArchivo::disponible() {
     const std::lock_guard<std::mutex> candado(mutex_);
-    return datos_.is_open() && datos_.good() && indice_.saludable();
+    return datos_.is_open() && datos_.good() && indice_->saludable();
+}
+
+void RepositorioArchivo::aplicarRegistro(const RegistroUsuario& registro) {
+    const std::lock_guard<std::mutex> candado(mutex_);
+    const Usuario usuario = desdeRegistro(registro);
+    const std::optional<uint64_t> posicion = indice_->buscar(usuario.id);
+    if (posicion) {
+        const Usuario anterior = desdeRegistro(leerRegistro(*posicion));
+        escribirRegistro(*posicion, registro);
+        quitarDeTablas(anterior);
+    } else {
+        // Igual que crear(): primero el registro y después el índice.
+        const uint64_t nueva = anexarRegistro(registro);
+        indice_->insertar(usuario.id, nueva);
+        siguienteId_ = std::max<uint64_t>(siguienteId_, static_cast<uint64_t>(usuario.id) + 1);
+    }
+    if (usuario.activo) agregarATablas(usuario);
+}
+
+void RepositorioArchivo::exportar(std::ostream& salida) {
+    const std::lock_guard<std::mutex> candado(mutex_);
+    datos_.flush();
+    datos_.clear();
+    datos_.seekg(0, std::ios::end);
+    const auto tamano = static_cast<uint64_t>(datos_.tellg());
+    datos_.seekg(0);
+    std::string bloque(64 * 1024, '\0');
+    uint64_t restante = tamano;
+    while (restante > 0) {
+        const auto parte = static_cast<std::streamsize>(std::min<uint64_t>(restante, bloque.size()));
+        datos_.read(bloque.data(), parte);
+        verificarFlujo("exportar usuarios.dat");
+        salida.write(bloque.data(), parte);
+        restante -= static_cast<uint64_t>(parte);
+    }
+}
+
+void RepositorioArchivo::reemplazarCon(const std::filesystem::path& archivoNuevo) {
+    const std::lock_guard<std::mutex> candado(mutex_);
+    std::error_code error;
+    // Atómico en el mismo sistema de archivos. Si falla, el repositorio sigue como estaba.
+    fs::rename(archivoNuevo, rutaDatos_, error);
+    if (error) throw ErrorAlmacenamiento("No se pudo reemplazar usuarios.dat: " + error.message());
+    datos_.close();
+    indice_.reset();
+    // Cada nodo construye su propio índice (17.4, paso 3): la recuperación de 11.7 lo rehace.
+    fs::remove(rutaIndice_, error);
+    idPorNombre_.clear();
+    idPorEmail_.clear();
+    siguienteId_ = 1;
+    registrosRecuperados_ = 0;
+    indice_ = std::make_unique<BTreeIndex>(rutaIndice_, capacidadCacheBTree_);
+    abrirArchivoDatos();
+    recorrerRegistros();
 }
 
 uint64_t RepositorioArchivo::siguienteId() {

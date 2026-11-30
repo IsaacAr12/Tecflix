@@ -85,9 +85,9 @@ con el mismo ejecutable, para medir antes y después:
 | `AFINIDAD_VIDEO` | O6: todos los segmentos de un video al mismo nodo |
 | `COMPRIMIR_RESPUESTAS` | O7: gzip de respuestas JSON de 1 KB o más |
 
-`MODO_ACTIVO_PASIVO=1` es **temporal** (SPEC 15.4): mientras no estén integradas las secciones
-17 (Usuarios) y 19 (Streaming), esos dos APIs atienden solo en A y B queda de respaldo. Con
-ellas integradas, se pone en `0` en los dos nodos.
+`MODO_ACTIVO_PASIVO` (SPEC 15.4) va en `0`: las secciones 17 (Usuarios con primario y réplica) y
+19 (copia de videos entre nodos) ya están integradas, así que los dos nodos atienden a la vez.
+Con `1`, Usuarios y Streaming atienden solo en A y B queda de respaldo; sirve para comparar.
 
 Después de cambiar un `.env`: `docker compose -f nodo.compose.yml --env-file nodo-a.env up -d`
 (recrea solo los contenedores que cambiaron).
