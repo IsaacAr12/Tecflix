@@ -19,8 +19,8 @@ const VIDEO = open(__ENV.VIDEO_SIEMBRA || "./videos/video-60s-720p.mp4", "b");
 
 export const options = {
   scenarios: {
-    usuarios: { executor: "shared-iterations", exec: "registrar", vus: 20, iterations: CANTIDAD_USUARIOS, maxDuration: "30m" },
-    videos: { executor: "shared-iterations", exec: "sembrarVideo", vus: 5, iterations: VIDEOS, maxDuration: "120m" },
+    usuarios: { executor: "shared-iterations", exec: "registrar", vus: Math.min(20, CANTIDAD_USUARIOS), iterations: CANTIDAD_USUARIOS, maxDuration: "30m" },
+    videos: { executor: "shared-iterations", exec: "sembrarVideo", vus: Math.min(5, VIDEOS), iterations: VIDEOS, maxDuration: "120m" },
   },
   thresholds: { checks: ["rate==1.0"] },
 };

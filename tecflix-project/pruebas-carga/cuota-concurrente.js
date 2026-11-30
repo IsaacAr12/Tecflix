@@ -31,6 +31,8 @@ export function setup() {
   if (!TOKEN_INTERNO) fail("Defina TOKEN_INTERNO");
   const usuario = asegurarUsuario(`cuota_${Date.now()}`, CLAVE);
   const inicial = cuota(URLS.usuarios[0], usuario.id);
+  if (typeof inicial.disponible_bytes !== "number") fail(`Respuesta de cuota inesperada: ${JSON.stringify(inicial)}`);
+  if (inicial.disponible_bytes < (CABEN + 1) * VIDEO_BYTES) fail("La cuota no alcanza para la prueba: use un video más chico");
   // Deja libre espacio para CABEN videos y medio: la sexta reserva ya no cabe.
   const relleno = inicial.disponible_bytes - Math.floor((CABEN + 0.5) * VIDEO_BYTES);
   const res = http.post(`${URLS.usuarios[0]}/usuarios/${usuario.id}/uso`, JSON.stringify({ delta_bytes: relleno }), {
